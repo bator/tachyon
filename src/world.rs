@@ -511,7 +511,7 @@ impl World {
                 let h = &hits[0];
                 let s = &self.shards[h.shard as usize];
                 let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
-                let has_pc = parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4);
+                let has_pc = parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4 && !crate::text::is_text_house_number(q));
                 has_pc && {
                     // A sole 4-digit number that already matched as a street house number (e.g. "1600 Pennsylvania Ave")
                     // is not a mismatched postcode.

@@ -4664,6 +4664,260 @@ fn international_postcodes_routing_and_scoring() {
 }
 
 #[test]
+fn greek_spaced_postcode_is_not_a_house_number() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-gr-spaced-pc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("gr", tachyon::text::country_langs("gr"));
+    // the busier part of the street has a house 61, the second half of the postcode "113 61"
+    let houses = [
+        (1, "32", "113 61", 23.7380),
+        (2, "61", "112 57", 23.7340),
+        (3, "63", "112 57", 23.7341),
+        (4, "65", "112 57", 23.7342),
+        (5, "67", "112 57", 23.7343),
+    ];
+    for (id, number, postcode, lon) in houses {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: "Αγίου Μελετίου".into(),
+            housenumber: number.into(),
+            city: "Αθήνα".into(),
+            postcode: postcode.into(),
+            lon,
+            lat: 38.0010,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "gr".into(),
+            ..Default::default()
+        });
+    }
+    let p = dir.join("gr.idx");
+    b.finish(&p, "test").unwrap();
+
+    let w = World::open(&p).unwrap();
+    for q in [
+        "Αγίου Μελετίου 32, 113 61 Αθήνα",
+        "113 61 Αθήνα, Αγίου Μελετίου 32",
+        "Αγίου Μελετίου 32, 11361 Αθήνα",
+        "Αγίου Μελετίου 32, GR-113 61 Αθήνα",
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "no hits for {q:?}");
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("32"), "{q}: {v}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One shard of houses `(street, number, postcode, city or "city; district", lon)`, all on one latitude, and the check that a query's
+/// first answer is a house by street and number, and by city when the number is written "71, Rakvere".
+fn number_form_shard(cc: &str, lat: f64, houses: &[(&str, &str, &str, &str, f64)], checks: &[(&str, &str, &str)]) {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-number-form-{cc}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new(cc, tachyon::text::country_langs(cc));
+    for (i, &(street, number, postcode, city, lon)) in houses.iter().enumerate() {
+        let (city, district) = city.split_once("; ").unwrap_or((city, ""));
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: i as u64 + 1,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: number.into(),
+            city: city.into(),
+            district: district.into(),
+            postcode: postcode.into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: cc.into(),
+            ..Default::default()
+        });
+    }
+    let p = dir.join(format!("{cc}.idx"));
+    b.finish(&p, "test").unwrap();
+    let w = World::open(&p).unwrap();
+    for &(q, street, number) in checks {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "no hits for {q:?}");
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let got = &v["features"][0]["properties"];
+        let (number, city) = number.split_once(", ").map_or((number, got["city"].as_str()), |(n, c)| (n, Some(c)));
+        let want = (Some(street), Some(number), city);
+        assert_eq!((got["street"].as_str(), got["housenumber"].as_str(), got["city"].as_str()), want, "{q}: {v}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bulgarian_block_numbers() {
+    let zh = "ж.к. Левски Г";
+    number_form_shard(
+        "bg",
+        42.7100,
+        &[
+            (zh, "бл. 19", "1836", "София", 23.3900),
+            (zh, "бл. 22Б", "1836", "София", 23.3920),
+            (zh, "19", "1836", "София", 23.3960),
+            (zh, "24", "1836", "София", 23.3980),
+            ("8-ми март", "8", "1836", "София", 23.4000),
+            ("8-ми март", "19", "1836", "София", 23.4020),
+        ],
+        &[
+            ("ж.к. Левски Г бл. 22Б, 1836 София", zh, "бл. 22Б"),
+            ("1836 София, ж.к. Левски Г бл. 22Б", zh, "бл. 22Б"),
+            ("ж.к. Левски Г бл.19, София", zh, "бл. 19"),
+            ("ж.к. Левски Г блок 19, София", zh, "бл. 19"),
+            ("ж.к. Левски Г 19, София", zh, "19"),
+            // no block 24: the house 24 is the next best
+            ("ж.к. Левски Г бл. 24, София", zh, "24"),
+            ("8-ми март 19, 1836 София", "8-ми март", "19"),
+        ],
+    );
+}
+
+#[test]
+fn maltese_postcodes_and_lettered_numbers() {
+    let (site, mel) = ("Għadira Caravan Site", "Il-Mellieħa");
+    number_form_shard(
+        "mt",
+        35.9700,
+        &[
+            (site, "E13", "MLH 9064", mel, 14.3500),
+            (site, "D45", "MLH 9064", mel, 14.3520),
+            ("Triq Vincenzo Dimech", "Block 4", "FRN 1700", "Il-Furjana", 14.5060),
+            ("Triq Vincenzo Dimech", "4", "FRN 1700", "Il-Furjana", 14.5080),
+        ],
+        &[
+            ("Għadira Caravan Site E13, MLH 9064 Il-Mellieħa", site, "E13"),
+            ("MLH 9064 Il-Mellieħa, Għadira Caravan Site D45", site, "D45"),
+            ("Għadira Caravan Site E13", site, "E13"),
+            ("E13 Għadira Caravan Site, Il-Mellieħa", site, "E13"),
+            ("Triq Vincenzo Dimech Block 4, FRN 1700 Il-Furjana", "Triq Vincenzo Dimech", "Block 4"),
+            ("Triq Vincenzo Dimech 4, FRN1700 Il-Furjana", "Triq Vincenzo Dimech", "4"),
+        ],
+    );
+}
+
+#[test]
+fn town_before_the_street() {
+    number_form_shard(
+        "it",
+        41.9000,
+        &[
+            ("Via San Fili", "31", "00132", "Roma", 12.7000),
+            ("Via Roma", "31", "87037", "San Fili", 16.1400),
+            ("Via Roma", "31", "00132", "Tivoli", 12.8000),
+            ("Via Mascali", "77", "00132", "Roma", 12.7200),
+            ("Via Roma", "77", "95016", "Mascali", 15.2000),
+        ],
+        &[
+            ("Roma, Via San Fili 31", "Via San Fili", "31"),
+            ("Via San Fili 31, Roma", "Via San Fili", "31"),
+            ("San Fili, Via Roma 31", "Via Roma", "31"),
+            ("Via Roma 31, San Fili", "Via Roma", "31"),
+            ("via mascali 77 roma", "Via Mascali", "77"),
+            ("via roma 77 mascali", "Via Roma", "77"),
+        ],
+    );
+}
+
+#[test]
+fn a_street_kind_in_the_name_of_the_town() {
+    // "trg" (square) is a street kind, and here part of the town's name
+    number_form_shard(
+        "si",
+        45.4000,
+        &[("Dol", "8", "8342", "Stari trg ob Kolpi", 15.0700), ("Stari trg ob Kolpi", "8", "8342", "Stari trg ob Kolpi", 15.0900)],
+        &[("Dol 8, 8342 Stari trg ob Kolpi", "Dol", "8"), ("Dol 8, Stari trg ob Kolpi", "Dol", "8")],
+    );
+}
+
+#[test]
+fn city_before_a_province_of_its_name() {
+    // the longer street of Zevio, in the province of Verona, is the more important one
+    let zevio = "Zevio; Verona";
+    number_form_shard(
+        "it",
+        45.4000,
+        &[
+            ("Corso Cavour", "33", "37121", "Verona", 10.9900),
+            ("Corso Cavour", "31", "37059", zevio, 11.1300),
+            ("Corso Cavour", "33", "37059", zevio, 11.1301),
+            ("Corso Cavour", "35", "37059", zevio, 11.1302),
+            ("Corso Cavour", "37", "37059", zevio, 11.1303),
+        ],
+        &[
+            ("Corso Cavour 33, Verona", "Corso Cavour", "33, Verona"),
+            ("Verona, Corso Cavour 33", "Corso Cavour", "33, Verona"),
+            ("Corso Cavour 33, Zevio", "Corso Cavour", "33, Zevio"),
+        ],
+    );
+}
+
+#[test]
+fn town_qualifier_before_the_street() {
+    number_form_shard(
+        "ee",
+        59.3500,
+        &[
+            ("Tallinna", "71", "44311", "Rakvere", 26.3600),
+            ("Tallinna", "71", "74805", "Loksa linn", 25.7200),
+            ("Pikk tänav", "3", "44307", "Rakvere", 26.3500),
+        ],
+        &[("Rakvere linn, Tallinna tänav 71", "Tallinna", "71, Rakvere"), ("Tallinna tänav 71, Rakvere linn", "Tallinna", "71, Rakvere")],
+    );
+}
+
+#[test]
+fn spanish_houses_without_a_number() {
+    number_form_shard(
+        "es",
+        42.9000,
+        &[
+            ("Lugar Son de Abaixo", "S-N", "15890", "Santiago de Compostela", -8.5400),
+            ("Lugar Son de Abaixo", "4", "15890", "Santiago de Compostela", -8.5500),
+        ],
+        &[
+            ("Lugar Son de Abaixo S-N, 15890 Santiago de Compostela", "Lugar Son de Abaixo", "S-N"),
+            ("Lugar Son de Abaixo s/n, Santiago de Compostela", "Lugar Son de Abaixo", "S-N"),
+            ("Lugar Son de Abaixo 4, Santiago de Compostela", "Lugar Son de Abaixo", "4"),
+        ],
+    );
+}
+
+#[test]
+fn turkish_streets_named_by_a_number() {
+    number_form_shard(
+        "tr",
+        39.7500,
+        &[
+            ("52-2. Sokak", "9", "58050", "Sivas", 37.0100),
+            ("52. Sokak", "9", "58050", "Sivas", 37.0200),
+            ("52-9. Sokak", "2", "58050", "Sivas", 37.0300),
+            ("1151/2. Sokak", "2/A", "58050", "Sivas", 37.0400),
+            ("2 Sokak", "10", "58050", "Sivas", 37.0500),
+            ("10 Sokak", "2", "58050", "Sivas", 37.0600),
+        ],
+        &[
+            ("52-2. Sokak 9, 58050 Sivas", "52-2. Sokak", "9"),
+            ("58050 Sivas, 52-9. Sokak 2", "52-9. Sokak", "2"),
+            ("52. Sokak 9, 58050 Sivas", "52. Sokak", "9"),
+            ("1151/2. Sokak 2/A, 58050 Sivas", "1151/2. Sokak", "2/A"),
+            ("10 Sokak 2, 58050 Sivas", "10 Sokak", "2"),
+            ("2 Sokak 10, 58050 Sivas", "2 Sokak", "10"),
+        ],
+    );
+}
+
+#[test]
 fn house_number_interpolation_end_to_end() {
     use tachyon::build::{Kind, Place};
     let dir = std::env::temp_dir().join(format!("tachyon-house-interp-{}", std::process::id()));

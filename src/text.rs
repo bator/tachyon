@@ -850,6 +850,11 @@ pub struct Parsed {
     pub nums: Vec<(String, usize)>,
     /// byte offset in `text` where the first `,` segment ended, when the query contained a comma
     pub comma_at: Option<usize>,
+    /// the length of `text` at the last house number of a query without a comma ("Via Mascali 77 Roma"), when
+    /// words stand on both sides of it
+    pub num_at: Option<usize>,
+    /// a house number stands before the first comma: the street comes first ("Dol 8, Stari trg ob Kolpi")
+    pub house_before_comma: bool,
     /// true when a two-token leading bare number + street-kind query (`"100 avenue"`, `"52 st"`) was kept in
     /// `text` as a potential English numbered street, leaving it ambiguous with `<housenumber> <street_type>`
     /// during live autocomplete (#80)
@@ -1018,14 +1023,22 @@ pub enum PostcodeMode {
     Ie,
     /// Poland (`31-019`)
     Pl,
-    /// Czechia, Slovakia, Sweden (`110 00`, `811 01`, `111 22`)
+    /// Czechia, Slovakia, Sweden, Greece (`110 00`, `811 01`, `111 22`, `113 61`)
     Spaced5,
     /// Australia, New Zealand (`3/246 Swanston St` -> unit `3`, house number `246`)
     UnitSlash,
+    /// Bulgaria (block numbers `бл. 19`)
+    Bg,
+    /// Malta (postcodes `MLH 9064`, house numbers `E13` and `Block 4`)
+    Mt,
+    /// Türkiye (streets named by a number: `52-2. Sokak`)
+    Tr,
+    /// Spain (houses without a number: `S/N`, `S-N`)
+    Es,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 6;
+    pub const COUNT: usize = 10;
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1033,8 +1046,12 @@ impl PostcodeMode {
             "nl" => Self::Nl,
             "ie" => Self::Ie,
             "pl" => Self::Pl,
-            "cz" | "sk" | "se" => Self::Spaced5,
+            "cz" | "sk" | "se" | "gr" => Self::Spaced5,
             "au" | "nz" => Self::UnitSlash,
+            "bg" => Self::Bg,
+            "mt" => Self::Mt,
+            "tr" => Self::Tr,
+            "es" => Self::Es,
             _ => Self::Default,
         }
     }
@@ -1123,7 +1140,8 @@ pub fn us_zip4(t: &str) -> Option<&str> {
     (b.len() == 10 && b[5] == b'-' && b[..5].iter().all(u8::is_ascii_digit) && b[6..].iter().all(u8::is_ascii_digit)).then(|| &t[..5])
 }
 
-/// Spaced European country-prefixed 5-digit postcodes (`S-431 36`, `SE-221 85`, `CZ-110 00`, `SK-811 01`).
+/// Spaced European country-prefixed 5-digit postcodes (`S-431 36`, `SE-221 85`, `CZ-110 00`, `SK-811 01`,
+/// `GR-113 61`).
 pub fn strip_spaced_postal_country_prefix(t: &str, raw_next: Option<&str>) -> Option<(&'static str, String)> {
     if !t.is_ascii() {
         return None;
@@ -1139,6 +1157,8 @@ pub fn strip_spaced_postal_country_prefix(t: &str, raw_next: Option<&str>) -> Op
         "cz"
     } else if prefix.eq_ignore_ascii_case("sk") {
         "sk"
+    } else if prefix.eq_ignore_ascii_case("gr") {
+        "gr"
     } else {
         return None;
     };
@@ -1151,7 +1171,8 @@ pub fn strip_spaced_postal_country_prefix(t: &str, raw_next: Option<&str>) -> Op
     }
 }
 
-/// Spaced 5-digit postcodes (`110 00`, `811 01`, `111 22`) used in CZ, SK and SE. Gated to those shards.
+/// Spaced 5-digit postcodes (`110 00`, `811 01`, `111 22`, `113 61`) used in CZ, SK, SE and GR. Gated to those
+/// shards.
 fn spaced5_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
     let b = t.as_bytes();
     if !t.is_ascii() || b.len() != 3 || !b.iter().all(u8::is_ascii_digit) {
@@ -1165,6 +1186,60 @@ fn spaced5_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
         }
     }
     None
+}
+
+/// A Maltese postcode (`MLH 9064` or `MLH9064`): three letters and four digits. Gated to MT shards.
+fn mt_postcode(t: &str, next: Option<&str>) -> Option<(String, bool)> {
+    let letters = |s: &[u8]| s.len() == 3 && s.iter().all(u8::is_ascii_alphabetic);
+    let digits = |s: &[u8]| s.len() == 4 && s.iter().all(u8::is_ascii_digit);
+    let b = t.as_bytes();
+    if b.len() == 7 && letters(&b[..3]) && digits(&b[3..]) {
+        return Some((crate::build::norm_num(t), false));
+    }
+    let n = next.filter(|n| letters(b) && digits(n.as_bytes()))?;
+    Some((crate::build::norm_num(&format!("{t}{n}")), true))
+}
+
+/// A number after a label ("бл. 19", "бл.19", "Block 4"): the label is the lower-case text before the digits.
+/// Returns the number's text and whether it took the next token.
+fn labelled_num<'a>(t: &'a str, next: Option<&'a str>, labels: &[&str]) -> Option<(&'a str, bool)> {
+    let at = t.find(|c: char| c.is_ascii_digit()).unwrap_or(t.len());
+    let label = t[..at].trim_end_matches('.').to_lowercase();
+    if !labels.contains(&label.as_str()) {
+        return None;
+    }
+    if at < t.len() {
+        return Some((&t[at..], false));
+    }
+    next.filter(|n| n.starts_with(|c: char| c.is_ascii_digit())).map(|n| (n, true))
+}
+
+/// The endings of Bulgarian ordinals in street names ("3-та", "2-ри юни", "8-ми март", "25-ти септември").
+fn is_bg_ordinal_suffix(suf: &str) -> bool {
+    matches!(suf.to_lowercase().as_str(), "ва" | "ви" | "ма" | "ми" | "на" | "ра" | "ри" | "та" | "ти")
+}
+
+/// A house number of a letter and up to three digits (`E13`, `Q1`).
+fn is_lettered_num(t: &str) -> bool {
+    let b = t.as_bytes();
+    (2..=4).contains(&b.len()) && b[0].is_ascii_alphabetic() && b[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// "Sin número" ("S/N", "S-N"), normalised: the house has no number, and the register says so in its place.
+pub const NO_NUMBER: &str = "sn";
+
+/// Whether a number of `Parsed::nums` without leading digits is a house number ("ev148", "бл19", "block4", "e13")
+/// and not a postcode shape ("mlh9064", "ec3r7lp").
+pub fn is_text_house_number(q: &str) -> bool {
+    let labelled = ["ev", "бл", "block"].iter().any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
+    labelled || is_lettered_num(q) || q == NO_NUMBER
+}
+
+/// Whether `t` before `next` is the number that names a Turkish street ("52-2. Sokak", "1151/2. Sokak", "10 Cadde").
+fn is_tr_street_number(t: &str, next: Option<&str>) -> bool {
+    let kind = next.map(fold);
+    let is_kind = matches!(kind.as_deref(), Some("sokak" | "sokagi" | "sok" | "sk" | "cadde" | "caddesi" | "cad" | "cd"));
+    is_kind && t.split(['-', '/']).all(|p| !p.is_empty() && (p.bytes().all(|b| b.is_ascii_digit()) || p.len() == 1))
 }
 
 /// Strips a European postal country prefix from a postcode token (`LT-19201`, `LV-3120`, `L-8224`,
@@ -1471,7 +1546,7 @@ fn is_unit_value(n: &str) -> bool {
 }
 
 /// Like `parse`, with country-specific postcode merging enabled according to `mode`
-/// (e.g. NL `3521 CB`, IE `D02 X285`, PL `31-019`, CZ/SK/SE `110 00`).
+/// (e.g. NL `3521 CB`, IE `D02 X285`, PL `31-019`, CZ/SK/SE/GR `110 00`).
 /// Recognises a block/building suffix attached after a house number with a space, such as Latvian
 /// `k-56`, `k-8`, `k-34`, `k-2a` (korpuss) or Cyrillic `к-2`: one alphabetic letter, `-` or `/`,
 /// 1..=3 ASCII digits, and an optional trailing ASCII letter. Capped at 3 digits so it can never
@@ -1512,6 +1587,8 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     };
     let q = strip_leading_district_prefix(q);
     let mut out = Parsed::default();
+    let mut num_at = None;
+    let mut n_nums = 0;
     for raw_seg in q.split_inclusive([',', ';']) {
         let ends_comma = raw_seg.ends_with(',');
         let seg = raw_seg.trim_end_matches([',', ';']);
@@ -1522,6 +1599,13 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         let mut skip_next = false;
         let mut last_hn_idx: Option<usize> = None;
         for (idx, &raw) in tokens.iter().enumerate() {
+            // (the number that the token before pushed, unless it is a postcode)
+            if out.nums.len() > n_nums {
+                n_nums = out.nums.len();
+                if out.nums.last().is_some_and(|(q, lead)| (1..=3).contains(lead) || is_text_house_number(q)) {
+                    num_at = Some(out.text.len());
+                }
+            }
             if skip_next {
                 skip_next = false;
                 continue;
@@ -1593,6 +1677,51 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     if let Some(pc) = spaced5_postcode(t, raw_next) {
                         skip_next = pc.1;
                         out.nums.push((pc.0, 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Bg => {
+                    // "бл. 19" and "блок 19" are one number, as the shard stores it
+                    if let Some((n, two)) = labelled_num(t, next, &["бл", "блок"]) {
+                        skip_next = two;
+                        out.nums.push((format!("бл{}", crate::build::norm_num(n)), 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Mt => {
+                    // the number stands before or after the street ("E13 Għadira Caravan Site")
+                    let starts_letter = |n: &str| n.starts_with(char::is_alphabetic);
+                    let num = mt_postcode(t, next)
+                        .or_else(|| labelled_num(t, next, &["block"]).map(|(n, two)| (format!("block{}", crate::build::norm_num(n)), two)))
+                        .or_else(|| {
+                            (is_lettered_num(t) && (seg_has_text || next.is_some_and(starts_letter)))
+                                .then(|| (crate::build::norm_num(t), false))
+                        });
+                    if let Some(num) = num {
+                        skip_next = num.1;
+                        out.nums.push((num.0, 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Es => {
+                    if seg_has_text && (t.eq_ignore_ascii_case("s/n") || t.eq_ignore_ascii_case("s-n")) {
+                        out.nums.push((NO_NUMBER.to_string(), 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Tr => {
+                    if is_tr_street_number(t, next) {
+                        out.text.push_str(t);
+                        out.text.push(' ');
+                        seg_has_text = true;
                         attach_letter = false;
                         attach_block = false;
                         continue;
@@ -1722,7 +1851,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 // so the ordinal number is never mistaken for a house number (#64).
                 if (1..=3).contains(&lead) && ntok.as_bytes().get(lead) == Some(&b'-') {
                     let suf = &ntok[lead + 1..];
-                    if is_hyphen_ordinal_suffix(suf) {
+                    if is_hyphen_ordinal_suffix(suf) || (mode == PostcodeMode::Bg && is_bg_ordinal_suffix(suf)) {
                         out.text.push_str(&ntok[..lead]);
                         out.text.push(' ');
                         out.text.push_str(suf);
@@ -1854,6 +1983,13 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         }
         if ends_comma && out.comma_at.is_none() {
             out.comma_at = Some(out.text.len());
+            // (four bare digits may be a postcode, "1160/12" is a house)
+            let is_house = |(q, lead): &(String, usize)| match lead {
+                1..=3 => true,
+                4 => q.len() > 4,
+                _ => is_text_house_number(q),
+            };
+            out.house_before_comma = out.nums.iter().any(is_house);
         }
     }
     if out.text.ends_with(' ') {
@@ -1862,6 +1998,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     if let Some(at) = out.comma_at.as_mut() {
         *at = (*at).min(out.text.len());
     }
+    out.num_at = num_at.filter(|&at| out.comma_at.is_none() && at > 0 && at < out.text.len());
     out
 }
 
