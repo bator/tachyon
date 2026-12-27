@@ -464,6 +464,12 @@ fetch_overture() {
   fi
   local sql_list
   sql_list=$(printf '%s' "$ccs" | sed "s/,/','/g")
+  # These datasets carry the label "LicenseRef-Proprietary" in Overture although their publishers release them for
+  # free reuse. Overture's own list links the terms: https://docs.overturemaps.org/attribution/
+  #   ee/countrywide  Estonian Land Board ADS, CC0
+  #   rs/countrywide  Republicki geodetski zavod, Serbian open data licence (https://data.gov.rs/sr/terms/)
+  #   Stadfangaskra   HMS Iceland, guidelines on the reuse of public information (attribution)
+  local open_datasets="'ee/countrywide','rs/countrywide','Stadfangaskrá'"
   echo "Exporting Overture Maps Addresses ($release, excluding proprietary licenses) for $ccs to per-country $OUT/<cc>.ndjson.zst..."
   duckdb -c "
     INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;
@@ -486,7 +492,7 @@ fetch_overture() {
       FROM read_parquet('s3://overturemaps-us-west-2/release/${release}/theme=addresses/type=address/*', filename=true, hive_partitioning=1)
       WHERE country IN ('${sql_list}')
         AND NOT list_contains(list_transform(sources, lambda s:
-          contains(lower(coalesce(s.license, '')), 'proprietary')
+          (contains(lower(coalesce(s.license, '')), 'proprietary') AND coalesce(s.dataset, '') NOT IN (${open_datasets}))
           OR contains(lower(coalesce(s.license, '')), 'noncommercial')
           OR contains(lower(coalesce(s.license, '')), 'non-commercial')
           OR contains(lower(coalesce(s.license, '')), 'by-nc')
@@ -556,6 +562,8 @@ except Exception:
         except Exception:
             pass
     raise
+for cc in sorted(allowed - procs.keys()):
+    print(f"Warning: Overture has no open-licensed records for {cc}, no register written", file=sys.stderr)
 if not procs:
     sys.exit("Overture export produced 0 open-licensed records for requested countries")
 ' "$OUT" "$ccs"
