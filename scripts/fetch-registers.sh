@@ -469,7 +469,8 @@ fetch_overture() {
   #   ee/countrywide  Estonian Land Board ADS, CC0
   #   rs/countrywide  Republicki geodetski zavod, Serbian open data licence (https://data.gov.rs/sr/terms/)
   #   Stadfangaskra   HMS Iceland, guidelines on the reuse of public information (attribution)
-  local open_datasets="'ee/countrywide','rs/countrywide','Stadfangaskrá'"
+  #   li/countrywide  swisstopo official directory of building addresses, open data terms (attribution)
+  local open_datasets="'ee/countrywide','li/countrywide','rs/countrywide','Stadfangaskrá'"
   echo "Exporting Overture Maps Addresses ($release, excluding proprietary licenses) for $ccs to per-country $OUT/<cc>.ndjson.zst..."
   duckdb -c "
     INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;

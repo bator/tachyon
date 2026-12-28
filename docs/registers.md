@@ -60,7 +60,7 @@ bash scripts/fetch-registers.sh registers overture:all
 
 Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard.
 
-Overture labels some openly published registers `LicenseRef-Proprietary`. The export keeps three of them by dataset name: `ee/countrywide` (Estonian Land Board, CC0), `rs/countrywide` (Republički geodetski zavod, [Serbian open data licence](https://data.gov.rs/sr/terms/), attribution) and `Stadfangaskrá` (HMS Iceland, guidelines on the reuse of public information, attribution). A country whose records are all filtered out gets no file, and the script prints a warning for it.
+Overture labels some openly published registers `LicenseRef-Proprietary`. The export keeps four of them by dataset name: `ee/countrywide` (Estonian Land Board, CC0), `li/countrywide` (swisstopo, [open data terms](https://www.swisstopo.admin.ch/ogd-conditions), attribution), `rs/countrywide` (Republički geodetski zavod, [Serbian open data licence](https://data.gov.rs/sr/terms/), attribution) and `Stadfangaskrá` (HMS Iceland, guidelines on the reuse of public information, attribution). A country whose records are all filtered out gets no file, and the script prints a warning for it.
 
 ### 2. Direct Official National Registers (auto-detected)
 
