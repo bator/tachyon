@@ -3330,7 +3330,9 @@ fn run(
         // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
         let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
         hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind, tier));
-        for &(num, x, y) in places.iter().filter(|_| num != NONE) {
+        // (its other places in the list only when they are not next to it)
+        let apart = |x: i32, y: i32| metres(hx as f64 / UNIT, hy as f64 / UNIT, x as f64 / UNIT, y as f64 / UNIT) >= 400.0;
+        for &(num, x, y) in places.iter().filter(|p| num != NONE && apart(p.1, p.2)) {
             hits.push((Hit { shard, ent: id, num, interp, score: score - 0.001, x, y }, hit_name, e.kind, tier));
         }
     }

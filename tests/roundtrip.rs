@@ -7449,3 +7449,73 @@ fn every_place_of_a_house_number_is_kept() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn reverse_prefers_the_street_address_and_lists_a_house_once() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-reverse-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("cz", tachyon::text::CS);
+    let mut house = |id: u64, street: &str, hn: &str, lon: f64, lat: f64| {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: hn.into(),
+            city: "Doubravčice".into(),
+            postcode: "282 01".into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "cz".into(),
+            ..Default::default()
+        });
+    };
+    // houses known by the town's name and number, and by their street
+    for (id, hn, lon) in [(136, "136", 14.79444), (186, "186", 14.79420), (190, "190", 14.79380)] {
+        house(id, "Doubravčice", hn, lon, 50.02163);
+        house(id, "Slunečná", hn, lon, 50.02163);
+    }
+    // a long building with two entrances, and the neighbour between them and its far end
+    house(300, "Slunečná", "200", 14.79600, 50.02163);
+    house(301, "Slunečná", "200", 14.79625, 50.02163);
+    house(302, "Slunečná", "202", 14.79655, 50.02163);
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 0,
+        kind: Kind::Poi,
+        names: vec!["282 01".into()],
+        city: "Doubravčice".into(),
+        postcode: "282 01".into(),
+        lon: 14.79420,
+        lat: 50.02163,
+        key: "place".into(),
+        value: "postcode".into(),
+        cc: "cz".into(),
+        ..Default::default()
+    });
+    let p = dir.join("cz.idx");
+    b.finish(&p, "test").unwrap();
+    let w = World::open(&p).unwrap();
+    let rev = |lon: f64, limit: usize| {
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&w.reverse(lon, 50.02163, limit, 1.0), "")).unwrap();
+        let text = |f: &serde_json::Value| {
+            let p = &f["properties"];
+            format!("{} {}", p["street"].as_str().unwrap_or("-"), p["housenumber"].as_str().unwrap_or("-"))
+        };
+        v["features"].as_array().unwrap().iter().map(text).collect::<Vec<_>>()
+    };
+    assert_eq!(rev(14.79444, 1), ["Slunečná 136"]);
+    assert_eq!(rev(14.79420, 1), ["Slunečná 186"]);
+    // either end of the long building
+    assert_eq!(rev(14.79600, 1), ["Slunečná 200"]);
+    assert_eq!(rev(14.79626, 1), ["Slunečná 200"]);
+    let list = rev(14.79610, 5);
+    assert_eq!(list.iter().filter(|a| *a == "Slunečná 200").count(), 1, "{list:?}");
+    let list = rev(14.79444, 5);
+    assert_eq!(list.iter().filter(|a| a.ends_with(" 136")).count(), 1, "{list:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

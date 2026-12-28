@@ -835,31 +835,37 @@ fn km(ax: i32, ay: i32, bx: i32, by: i32) -> f64 {
     ((ax as i64 - bx as i64) as f64 / 1e7 * 111.32 * lat.cos()).hypot((ay as i64 - by as i64) as f64 / 1e7 * 110.54)
 }
 /// One house number of a street has several places when its buildings stand apart, or when the town has two streets
-/// of that name (villages of one municipality). Points of one source nearer than this are one place.
-const SAME_PLACE_KM: f64 = 0.03;
-/// The same between a register and the map, which put the point on another part of the plot.
-const SAME_PLACE_SOURCES_KM: f64 = 0.1;
+/// of that name (villages of one municipality). A large house has several too (its entrances, or its point in the
+/// register and on the map), and all are kept: with one of them, a neighbour is nearer to the other side of the house.
+/// Points nearer than this are one place.
+const SAME_PLACE_KM: f64 = 0.005;
+/// Points of one number nearer than this are the same house, whichever source they are from.
+const SAME_HOUSE_KM: f64 = 0.1;
 /// The most places kept for one number of a street ("s/n" can stand for a whole village).
-const MAX_PLACES: usize = 8;
+const MAX_PLACES: usize = 32;
 
 /// Merges the points of each number (`same` says that two entries have one number, entries of one number are
-/// adjacent) into its places. The first point of a place stays, `merge(kept, dropped)` sees the others.
-fn number_places<T>(nums: &mut Vec<T>, at: impl Fn(&T) -> (u32, i32, i32, u64), same: impl Fn(&T, &T) -> bool, merge: impl Fn(&mut T, &T)) {
+/// adjacent) into its places. The first point of a place stays, and `merge(first, other)` sees the other points of
+/// the same house.
+fn number_places<T>(nums: &mut Vec<T>, at: impl Fn(&T) -> (u32, i32, i32), same: impl Fn(&T, &T) -> bool, merge: impl Fn(&mut T, &T)) {
     let mut kept: Vec<T> = Vec::with_capacity(nums.len());
     let mut first = 0;
     for n in nums.drain(..) {
         if kept.last().is_some_and(|k| !same(k, &n)) {
             first = kept.len();
         }
-        let (_, x, y, osm) = at(&n);
-        let place = kept[first..].iter().position(|k| {
-            let (_, kx, ky, kosm) = at(k);
-            km(kx, ky, x, y) < if (kosm == 0) == (osm == 0) { SAME_PLACE_KM } else { SAME_PLACE_SOURCES_KM }
-        });
-        match place {
-            Some(i) => merge(&mut kept[first + i], &n),
-            None if kept.len() - first < MAX_PLACES => kept.push(n),
-            None => {}
+        let (_, x, y) = at(&n);
+        let mut known = false;
+        for k in &mut kept[first..] {
+            let (_, kx, ky) = at(k);
+            let d = km(kx, ky, x, y);
+            if d < SAME_HOUSE_KM {
+                merge(k, &n);
+            }
+            known |= d < SAME_PLACE_KM;
+        }
+        if !known && kept.len() - first < MAX_PLACES {
+            kept.push(n);
         }
     }
     *nums = kept;
@@ -1424,7 +1430,7 @@ impl Builder {
         if d.nums.len() >= 30_000 {
             let strs = &self.n.strs;
             d.nums.sort_by(|a, b| strs.get(a.0).cmp(strs.get(b.0)));
-            number_places(&mut d.nums, |n| *n, |a, b| a.0 == b.0, |_, _| {});
+            number_places(&mut d.nums, |n| (n.0, n.1, n.2), |a, b| a.0 == b.0, |_, _| {});
         }
         if d.nums.len() < 30_000 {
             d.nums.push((hn_id, x, y, 0));
@@ -1453,7 +1459,7 @@ impl Builder {
                 continue;
             }
             d.nums.sort_by(|a, b| strs.get(a.0).cmp(strs.get(b.0)));
-            number_places(&mut d.nums, |n| *n, |a, b| a.0 == b.0, |_, _| {});
+            number_places(&mut d.nums, |n| (n.0, n.1, n.2), |a, b| a.0 == b.0, |_, _| {});
             d.nums.shrink_to_fit();
             let (ext, px, py) = spread(d.nums.iter().map(|n| (n.1, n.2))).unwrap_or(([0; 4], d.nums[0].1, d.nums[0].2));
             d.ext = ext;
@@ -1783,7 +1789,8 @@ impl Builder {
         }
         // a number a piece holds is not also on the street it was taken from (a register's street names the same
         // houses without the part of the town), unless that is another house, or the register has it in another town
-        // or postcode than the map ("Valsamoggia", not "Crespellano"): then both addresses are searched for
+        // or postcode than the map ("Valsamoggia", not "Crespellano"): then both addresses are searched for. The piece
+        // takes the register's point of the house as another place of it.
         taken.sort_unstable();
         taken.dedup();
         for &(piece, from) in &taken {
@@ -1801,9 +1808,11 @@ impl Builder {
             for n in &p.nums {
                 have.entry(norm_num(strs.get(n.0))).or_default().push((n.1, n.2));
             }
-            self.m.drafts[from as usize].nums.retain(|n| {
-                !have.get(&norm_num(strs.get(n.0))).is_some_and(|at| at.iter().any(|&(x, y)| km(x, y, n.1, n.2) < SAME_PLACE_SOURCES_KM))
+            let (moved, stay): (Vec<_>, Vec<_>) = f.nums.iter().partition(|n| {
+                have.get(&norm_num(strs.get(n.0))).is_some_and(|at| at.iter().any(|&(x, y)| km(x, y, n.1, n.2) < SAME_HOUSE_KM))
             });
+            self.m.drafts[from as usize].nums = stay;
+            self.m.drafts[piece as usize].nums.extend(moved);
         }
         for d in self.m.drafts.iter_mut().filter(|d| d.from_houses) {
             if let Some((ext, x, y)) = spread(d.nums.iter().map(|n| (n.1, n.2))) {
@@ -1923,7 +1932,7 @@ impl Builder {
                         keyed.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
                         number_places(
                             &mut keyed,
-                            |k| k.2,
+                            |k| (k.2 .0, k.2 .1, k.2 .2),
                             |a, b| a.1 == b.1,
                             |b, a| {
                                 const FROM_HOUSE: u64 = 1u64 << 61;
