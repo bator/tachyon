@@ -1140,11 +1140,12 @@ impl World {
                     if k.num != n || !near(k) {
                         return false;
                     }
-                    if k.shard == h.shard {
-                        return k.name == e.name;
+                    if k.shard == h.shard && k.name == e.name {
+                        return true;
                     }
+                    // (a register writes "VIA ROMA", the map "Via Roma")
                     let ks = &self.shards[k.shard as usize];
-                    ks.strs().get(k.name, &mut a) == s.strs().get(e.name, &mut b)
+                    ks.strs().get(k.name, &mut a).to_lowercase() == s.strs().get(e.name, &mut b).to_lowercase()
                 };
                 if seen_num.iter().any(same_house) {
                     continue;
@@ -1457,10 +1458,11 @@ impl World {
                                     let rank = if e.kind == 1 { m + STREET_BIAS_M } else { m };
                                     found.push((rank, m, Hit { shard: i as u16, ent: id, num: NONE, interp: 0, score: 0.0, x: hx, y: hy }));
                                 }
-                                // a street's houses lie around its line or point: `layer=address` collects every
-                                // house number within `radius` regardless of street centroid distance or per-street
-                                // cap, while default / `layer=house` keeps up to `limit.clamp(1, 5)` nearest houses
-                                if want_nums && (addr_mode || m_sq < 9_000_000.0) {
+                                // (a house can be kilometres from the street's point: the grid lists the street at each of
+                                // its houses.) `layer=address` collects every house number within `radius` regardless of
+                                // the per-street cap, while default / `layer=house` keeps up to `limit.clamp(1, 5)`
+                                // nearest houses
+                                if want_nums {
                                     if addr_mode {
                                         s.num_coords(&e, |k, nx, ny| {
                                             let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);

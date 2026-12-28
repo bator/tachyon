@@ -7362,3 +7362,90 @@ fn leading_housenumber_street_type_autocomplete_keeps_hits_and_preserves_us_numb
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn every_place_of_a_house_number_is_kept() {
+    use tachyon::build::{Kind, Place, RegisterStreet};
+    let dir = std::env::temp_dir().join(format!("tachyon-places-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("fi", tachyon::text::DE);
+    // number 51 is two farm buildings 130 m apart, one of them twice; number 10 is in two villages of the municipality
+    b.add_register_street(RegisterStreet {
+        names: vec!["Vehkaojantie".into()],
+        postcode: "61160".into(),
+        city: "Koura".into(),
+        district: String::new(),
+        cc: "fi".into(),
+        numbers: vec![
+            ("10".into(), 23.0600, 62.6700),
+            ("51".into(), 23.0705, 62.6715),
+            ("51".into(), 23.0706, 62.6715),
+            ("51".into(), 23.0730, 62.6715),
+            ("53".into(), 23.0750, 62.6716),
+            ("10".into(), 23.1600, 62.6700),
+        ],
+    });
+    // the map has the houses under the old town's name, the register under the new one
+    b.add_register_street(RegisterStreet {
+        names: vec!["VIA SAN LORENZO".into()],
+        postcode: String::new(),
+        city: "Valsamoggia".into(),
+        district: String::new(),
+        cc: "fi".into(),
+        numbers: vec![("24".into(), 11.1370, 44.5497), ("26".into(), 11.1375, 44.5498), ("90".into(), 11.1450, 44.5480)],
+    });
+    b.finish_registers();
+    for (id, hn, city, district, lon, lat) in [
+        (24, "24", "Valsamoggia", "Monteveglio", 11.1370, 44.5497),
+        (90, "90", "Valsamoggia", "Monteveglio", 11.1450, 44.5480),
+        (26, "26", "Crespellano", "Crespellano", 11.1375, 44.5498),
+    ] {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: "Via San Lorenzo".into(),
+            housenumber: hn.into(),
+            city: city.into(),
+            district: district.into(),
+            postcode: "40053".into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "fi".into(),
+            ..Default::default()
+        });
+    }
+    let p = dir.join("fi.idx");
+    b.finish(&p, "test").unwrap();
+    let w = World::open(&p).unwrap();
+    let props = |hits: &[tachyon::search::Hit]| {
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(hits, "de")).unwrap();
+        v["features"].as_array().unwrap().clone()
+    };
+    for (lon, lat, hn) in [(23.0705, 62.6715, "51"), (23.0730, 62.6715, "51"), (23.0750, 62.6716, "53"), (23.1600, 62.6700, "10")] {
+        let f = props(&w.reverse(lon, lat, 1, 1.0));
+        assert!(!f.is_empty(), "reverse {lon},{lat}: nothing");
+        assert_eq!(f[0]["properties"]["housenumber"].as_str(), Some(hn), "reverse {lon},{lat}: {f:?}");
+    }
+    // both villages are listed, the one near the centre of the map first
+    let q = |q: &str, at: Option<(f64, f64)>| {
+        props(&w.search(&Query { q: q.into(), limit: 5, lon: at.map(|a| a.0), lat: at.map(|a| a.1), typos: true, ..Default::default() }))
+    };
+    let lon = |f: &serde_json::Value| f["geometry"]["coordinates"][0].as_f64().unwrap();
+    let tens = |f: &[serde_json::Value]| f.iter().filter(|f| f["properties"]["housenumber"] == "10").map(lon).collect::<Vec<_>>();
+    assert_eq!(tens(&q("Vehkaojantie 10, 61160 Koura", None)), [23.06, 23.16]);
+    assert_eq!(tens(&q("Vehkaojantie 10, 61160 Koura", Some((23.15, 62.67)))), [23.16, 23.06]);
+    // two buildings next to each other are one line in the list
+    let f = q("Vehkaojantie 51, 61160 Koura", None);
+    assert_eq!(f.iter().filter(|f| f["properties"]["housenumber"] == "51").count(), 1, "{f:?}");
+    for town in ["Valsamoggia", "Crespellano"] {
+        let f = q(&format!("Via San Lorenzo 26, {town}"), None);
+        assert_eq!(f[0]["properties"]["housenumber"].as_str(), Some("26"), "{town}: {f:?}");
+        assert_eq!(f[0]["properties"]["city"].as_str(), Some(town), "{f:?}");
+        assert_eq!(f.iter().filter(|f| f["properties"]["housenumber"] == "26").count(), 1, "{town}: {f:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

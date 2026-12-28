@@ -2906,6 +2906,8 @@ fn run(
         // ---- house numbers and postcodes
         let mut num = NONE;
         let mut exact_house = false;
+        // other places with the number that was found (two buildings, or two villages of one municipality)
+        let mut places: Vec<(u32, i32, i32)> = Vec::new();
         let mut matched_poi_hnr = false;
         let mut unmatched_hnr = 0u32;
         let mut interp = 0u32;
@@ -3016,16 +3018,24 @@ fn run(
                 // typed, the first that begins so ("12" of "121")
                 let mut found: Option<(u32, f32, i32, i32)> = None;
                 s.nums(&e, |i, h| {
+                    if found.is_some_and(|f| f.1 >= 1.2) {
+                        let same =
+                            if h.n == u32::MAX { digits == 0 && eq_norm_num(h.rest, q) } else { h.n == lead && eq_norm_num(h.rest, rest) };
+                        if same {
+                            places.push((i, h.x, h.y));
+                        }
+                        return same;
+                    }
                     if h.n == u32::MAX {
                         if found.is_none() && eq_norm_num(h.rest, q) {
                             found = Some((i, 1.2, h.x, h.y));
                         }
-                        return found.is_none();
+                        return found.is_none_or(|f| f.1 >= 1.2);
                     }
                     if h.n == lead {
                         if eq_norm_num(h.rest, rest) {
                             found = Some((i, 1.2, h.x, h.y));
-                            return false;
+                            return true;
                         }
                         if found.is_none() {
                             found = Some((i, 0.8, h.x, h.y));
@@ -3103,7 +3113,18 @@ fn run(
                         });
                     }
                 }
-                if let Some((i, bonus, x, y)) = found {
+                if let Some((mut i, bonus, mut x, mut y)) = found {
+                    // of several places the one nearest to the centre of the map
+                    if let (Some((lon, lat, kx, _)), false) = (pos_geo, places.is_empty()) {
+                        let far = |x: i32, y: i32| metres_kx(lon, lat, x as f64 / UNIT, y as f64 / UNIT, kx);
+                        for p in places.iter_mut() {
+                            if far(p.1, p.2) < far(x, y) {
+                                std::mem::swap(&mut p.0, &mut i);
+                                std::mem::swap(&mut p.1, &mut x);
+                                std::mem::swap(&mut p.2, &mut y);
+                            }
+                        }
+                    }
                     num = i;
                     exact_house = bonus >= 1.2;
                     (hx, hy) = (x, y);
@@ -3309,6 +3330,9 @@ fn run(
         // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
         let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
         hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind, tier));
+        for &(num, x, y) in places.iter().filter(|_| num != NONE) {
+            hits.push((Hit { shard, ent: id, num, interp, score: score - 0.001, x, y }, hit_name, e.kind, tier));
+        }
     }
     stage::add(Stage::Score, t2);
     if TRACE.with(|t| *t) {

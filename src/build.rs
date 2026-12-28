@@ -834,6 +834,36 @@ fn km(ax: i32, ay: i32, bx: i32, by: i32) -> f64 {
     let lat = (ay as f64 / 1e7).to_radians();
     ((ax as i64 - bx as i64) as f64 / 1e7 * 111.32 * lat.cos()).hypot((ay as i64 - by as i64) as f64 / 1e7 * 110.54)
 }
+/// One house number of a street has several places when its buildings stand apart, or when the town has two streets
+/// of that name (villages of one municipality). Points of one source nearer than this are one place.
+const SAME_PLACE_KM: f64 = 0.03;
+/// The same between a register and the map, which put the point on another part of the plot.
+const SAME_PLACE_SOURCES_KM: f64 = 0.1;
+/// The most places kept for one number of a street ("s/n" can stand for a whole village).
+const MAX_PLACES: usize = 8;
+
+/// Merges the points of each number (`same` says that two entries have one number, entries of one number are
+/// adjacent) into its places. The first point of a place stays, `merge(kept, dropped)` sees the others.
+fn number_places<T>(nums: &mut Vec<T>, at: impl Fn(&T) -> (u32, i32, i32, u64), same: impl Fn(&T, &T) -> bool, merge: impl Fn(&mut T, &T)) {
+    let mut kept: Vec<T> = Vec::with_capacity(nums.len());
+    let mut first = 0;
+    for n in nums.drain(..) {
+        if kept.last().is_some_and(|k| !same(k, &n)) {
+            first = kept.len();
+        }
+        let (_, x, y, osm) = at(&n);
+        let place = kept[first..].iter().position(|k| {
+            let (_, kx, ky, kosm) = at(k);
+            km(kx, ky, x, y) < if (kosm == 0) == (osm == 0) { SAME_PLACE_KM } else { SAME_PLACE_SOURCES_KM }
+        });
+        match place {
+            Some(i) => merge(&mut kept[first + i], &n),
+            None if kept.len() - first < MAX_PLACES => kept.push(n),
+            None => {}
+        }
+    }
+    *nums = kept;
+}
 fn leading(h: &str) -> u32 {
     let d: String = h.chars().take_while(|c| c.is_ascii_digit()).collect();
     d.parse().unwrap_or(u32::MAX)
@@ -1388,13 +1418,13 @@ impl Builder {
         let hn_id = self.n.strs.id(hn);
         let d = &mut self.m.drafts[id as usize];
         // Fast-path adjacent box/apartment duplicates (common in sorted registers like BeST / BAN / BAG)
-        if d.nums.last().is_some_and(|n| n.0 == hn_id) {
+        if d.nums.last().is_some_and(|n| n.0 == hn_id && km(n.1, n.2, x, y) < SAME_PLACE_KM) {
             return (created, false);
         }
         if d.nums.len() >= 30_000 {
             let strs = &self.n.strs;
             d.nums.sort_by(|a, b| strs.get(a.0).cmp(strs.get(b.0)));
-            d.nums.dedup_by(|a, b| a.0 == b.0);
+            number_places(&mut d.nums, |n| *n, |a, b| a.0 == b.0, |_, _| {});
         }
         if d.nums.len() < 30_000 {
             d.nums.push((hn_id, x, y, 0));
@@ -1423,7 +1453,7 @@ impl Builder {
                 continue;
             }
             d.nums.sort_by(|a, b| strs.get(a.0).cmp(strs.get(b.0)));
-            d.nums.dedup_by(|a, b| a.0 == b.0);
+            number_places(&mut d.nums, |n| *n, |a, b| a.0 == b.0, |_, _| {});
             d.nums.shrink_to_fit();
             let (ext, px, py) = spread(d.nums.iter().map(|n| (n.1, n.2))).unwrap_or(([0; 4], d.nums[0].1, d.nums[0].2));
             d.ext = ext;
@@ -1752,17 +1782,28 @@ impl Builder {
             }
         }
         // a number a piece holds is not also on the street it was taken from (a register's street names the same
-        // houses without the part of the town)
+        // houses without the part of the town), unless that is another house, or the register has it in another town
+        // or postcode than the map ("Valsamoggia", not "Crespellano"): then both addresses are searched for
         taken.sort_unstable();
         taken.dedup();
         for &(piece, from) in &taken {
             if !self.m.drafts[from as usize].register {
                 continue;
             }
-            let have: std::collections::HashSet<String> =
-                self.m.drafts[piece as usize].nums.iter().map(|n| norm_num(self.n.strs.get(n.0))).collect();
             let strs = &self.n.strs;
-            self.m.drafts[from as usize].nums.retain(|n| !have.contains(&norm_num(strs.get(n.0))));
+            let (p, f) = (&self.m.drafts[piece as usize], &self.m.drafts[from as usize]);
+            let town = |d: &Draft| strs.get(self.n.adms[d.adm as usize][0]).to_lowercase();
+            let (p_pc, f_pc) = (strs.get(p.postcode), strs.get(f.postcode));
+            if town(p) != town(f) || (!f.reg_no_pc && !p_pc.is_empty() && !f_pc.is_empty() && p_pc != f_pc) {
+                continue;
+            }
+            let mut have: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
+            for n in &p.nums {
+                have.entry(norm_num(strs.get(n.0))).or_default().push((n.1, n.2));
+            }
+            self.m.drafts[from as usize].nums.retain(|n| {
+                !have.get(&norm_num(strs.get(n.0))).is_some_and(|at| at.iter().any(|&(x, y)| km(x, y, n.1, n.2) < SAME_PLACE_SOURCES_KM))
+            });
         }
         for d in self.m.drafts.iter_mut().filter(|d| d.from_houses) {
             if let Some((ext, x, y)) = spread(d.nums.iter().map(|n| (n.1, n.2))) {
@@ -1870,7 +1911,7 @@ impl Builder {
         drafts.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
         let n = drafts.len();
 
-        // ---- house numbers in order, each spelling once (the first source to name it wins), in parallel
+        // ---- house numbers in order, each spelling once per place (the first source to name it wins), in parallel
         let par = threads();
         std::thread::scope(|sc| {
             for part in drafts.chunks_mut(n.div_ceil(par).max(1024)) {
@@ -1880,17 +1921,17 @@ impl Builder {
                         let mut keyed: Vec<KeyedNum> =
                             d.nums.drain(..).map(|n| (leading(strs.get(n.0)), norm_num(strs.get(n.0)), n)).collect();
                         keyed.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
-                        keyed.dedup_by(|a, b| {
-                            if a.1 == b.1 {
+                        number_places(
+                            &mut keyed,
+                            |k| k.2,
+                            |a, b| a.1 == b.1,
+                            |b, a| {
                                 const FROM_HOUSE: u64 = 1u64 << 61;
                                 if a.2 .3 != 0 && (b.2 .3 == 0 || ((b.2 .3 & FROM_HOUSE) == 0 && (a.2 .3 & FROM_HOUSE) != 0)) {
                                     b.2 .3 = a.2 .3;
                                 }
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                            },
+                        );
                         d.nums = keyed.into_iter().map(|k| k.2).collect();
                         d.nums.shrink_to_fit();
                     }
