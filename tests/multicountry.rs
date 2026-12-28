@@ -2285,3 +2285,34 @@ fn issue70_latvian_block_suffix_and_danish_street_abbreviations() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The word that ends a town-first query is a street kind in the country of the address and a rare plain word in
+/// others: more of those than are asked must not push it out.
+#[test]
+fn town_first_query_ending_in_a_street_kind_reaches_its_country() {
+    let dir = temp_dir("street-kind-last");
+    let mut ie = Builder::new("ie", text::country_langs("ie"));
+    add_street_and_house(&mut ie, "ie", 1, vec!["Collins Avenue"], "13", "", "Dublin", -6.2400, 53.3800, 0.2);
+    for i in 2..60 {
+        let name = format!("Griffith {i} Road");
+        add_street_and_house(&mut ie, "ie", i, vec![name.as_str()], "1", "", "Dublin", -6.2500, 53.3300 + i as f64 * 0.001, 0.2);
+    }
+    ie.finish(&dir.join("ie.idx"), "test").unwrap();
+    // (with 16 countries or fewer, all of them are asked in the end)
+    let others = ["at", "cz", "de", "dk", "ee", "es", "fi", "hr", "hu", "it", "lt", "lv", "nl", "no", "pl", "pt", "se", "sk"];
+    for (n, cc) in others.into_iter().enumerate() {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for (i, name) in ["Dublin", "Collins", "Avenue"].into_iter().enumerate() {
+            add_street_and_house(&mut b, cc, i as u64 + 1, vec![name], "1", "", "Xanten", 5.0 + n as f64, 48.0, 0.2);
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    for q in ["Dublin, 13 Collins Avenue", "13 Collins Avenue, Dublin"] {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let got = &v["features"][0]["properties"];
+        assert_eq!((got["countrycode"].as_str(), got["housenumber"].as_str()), (Some("IE"), Some("13")), "{q}: {v}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

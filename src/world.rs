@@ -733,6 +733,8 @@ impl World {
         let ends_dot = p.q.trim_end().ends_with('.');
         let preserve_last = !ends_dot && search::words_of(&p.q, 0).last().is_none_or(|w| !w.as_bytes()[0].is_ascii_digit());
         let default_parsed = search::parse_of(&p.q, crate::text::PostcodeMode::Default);
+        // the last word is not a segment of its own, as the town "Court" is in "Rue du Temple 22, Court"
+        let in_street = p.q.rsplit(',').next().is_some_and(|seg| search::words_of(seg, 0).len() >= 2);
         let mut known: Vec<(bool, bool, u64, u64, usize)> = Vec::new();
         for (i, s) in self.shards.iter().enumerate() {
             if Some(i) == self.world {
@@ -817,6 +819,9 @@ impl World {
                     continue;
                 }
                 if k + 1 == n {
+                    // (a street kind is known wherever it is one, though the shard may hold its short form only: the
+                    // "avenue" of "Dublin, 13 Collins Avenue" is "ave" in Ireland and a rare word in Spain)
+                    exact_last |= skip_kind && in_street && is_kind(w);
                     let (a, b) = dict.prefix_range(w);
                     if b > a {
                         if n >= 2 && w.len() >= 4 && dict.find(w).is_some() {

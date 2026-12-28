@@ -1035,10 +1035,12 @@ pub enum PostcodeMode {
     Tr,
     /// Spain (houses without a number: `S/N`, `S-N`)
     Es,
+    /// Former Yugoslavia (houses without a number: `bb`, `бб`)
+    Bb,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1052,6 +1054,7 @@ impl PostcodeMode {
             "mt" => Self::Mt,
             "tr" => Self::Tr,
             "es" => Self::Es,
+            "ba" | "hr" | "me" | "mk" | "rs" => Self::Bb,
             _ => Self::Default,
         }
     }
@@ -1214,9 +1217,31 @@ fn labelled_num<'a>(t: &'a str, next: Option<&'a str>, labels: &[&str]) -> Optio
     next.filter(|n| n.starts_with(|c: char| c.is_ascii_digit())).map(|n| (n, true))
 }
 
-/// The endings of Bulgarian ordinals in street names ("3-та", "2-ри юни", "8-ми март", "25-ти септември").
-fn is_bg_ordinal_suffix(suf: &str) -> bool {
-    matches!(suf.to_lowercase().as_str(), "ва" | "ви" | "ма" | "ми" | "на" | "ра" | "ри" | "та" | "ти")
+/// The endings of Cyrillic and Georgian ordinals in street names ("8-ми март", "5-ы завулак", "10-ї бригади",
+/// "28-ма лінія", "4-го полка", "21-ე ქუჩა"). A house number has one letter after a dash ("12-Б"), so two or three
+/// are an ordinal, unless they are a label.
+fn is_cyrillic_ordinal_suffix(suf: &str) -> bool {
+    let low = suf.to_lowercase();
+    let is_letter = |c: char| c.is_alphabetic() && ('\u{0400}'..='\u{052F}').contains(&c) || ('\u{10D0}'..='\u{10FF}').contains(&c);
+    match low.chars().count() {
+        1 => matches!(low.as_str(), "ы" | "і" | "ї" | "ე"),
+        2 | 3 => low.chars().all(is_letter) && !matches!(low.as_str(), "бл" | "вл" | "кв" | "ст" | "стр" | "лит" | "под" | "оф"),
+        _ => false,
+    }
+}
+
+/// Whether "1-а" at `idx` is an ordinal ("1-а Мирна вулиця 12", "вулиця 5-а Текстильна 57") and not the house "1а":
+/// it begins the segment, or only a street kind is before it, and a word and then a number follow.
+fn is_feminine_ordinal(tokens: &[&str], idx: usize, suf: &str) -> bool {
+    let starts = |t: &&str, f: fn(char) -> bool| t.starts_with(f);
+    matches!(suf, "а" | "А")
+        && match idx {
+            0 => true,
+            1 => is_street_kind(&fold(tokens[0]), ALL_LANGS),
+            _ => false,
+        }
+        && tokens.get(idx + 1).is_some_and(|t| starts(t, char::is_alphabetic))
+        && tokens[idx + 1..].iter().any(|t| starts(t, |c| c.is_ascii_digit()))
 }
 
 /// A house number of a letter and up to three digits (`E13`, `Q1`).
@@ -1226,13 +1251,18 @@ fn is_lettered_num(t: &str) -> bool {
 }
 
 /// "Sin número" ("S/N", "S-N"), normalised: the house has no number, and the register says so in its place.
-pub const NO_NUMBER: &str = "sn";
+const NO_NUMBER: &str = "sn";
+
+/// Whether a number of `Parsed::nums` says that the house has none ("S/N", "bb" for "bez broja").
+pub fn is_no_number(q: &str) -> bool {
+    matches!(q, NO_NUMBER | "bb" | "бб")
+}
 
 /// Whether a number of `Parsed::nums` without leading digits is a house number ("ev148", "бл19", "block4", "e13")
 /// and not a postcode shape ("mlh9064", "ec3r7lp").
 pub fn is_text_house_number(q: &str) -> bool {
     let labelled = ["ev", "бл", "block"].iter().any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
-    labelled || is_lettered_num(q) || q == NO_NUMBER
+    labelled || is_lettered_num(q) || is_no_number(q)
 }
 
 /// Whether `t` before `next` is the number that names a Turkish street ("52-2. Sokak", "1151/2. Sokak", "10 Cadde").
@@ -1549,7 +1579,7 @@ fn is_unit_value(n: &str) -> bool {
 /// (e.g. NL `3521 CB`, IE `D02 X285`, PL `31-019`, CZ/SK/SE/GR `110 00`).
 /// Recognises a block/building suffix attached after a house number with a space, such as Latvian
 /// `k-56`, `k-8`, `k-34`, `k-2a` (korpuss) or Cyrillic `к-2`: one alphabetic letter, `-` or `/`,
-/// 1..=3 ASCII digits, and an optional trailing ASCII letter. Capped at 3 digits so it can never
+/// 1..=3 ASCII digits, and an optional trailing ASCII letter. Russian `к2` (корпус) and `с2` (строение) need no dash. Capped at 3 digits so it can never
 /// match a 4- or 5-digit country-prefixed postcode (e.g. `A-1010`, `D-10117`).
 fn is_block_suffix(t: &str) -> bool {
     let mut chars = t.chars();
@@ -1557,7 +1587,8 @@ fn is_block_suffix(t: &str) -> bool {
     if !first.is_alphabetic() {
         return false;
     }
-    if !matches!(chars.next(), Some('-' | '/')) {
+    let dashless = matches!(first, 'к' | 'К' | 'с' | 'С') && chars.as_str().starts_with(|c: char| c.is_ascii_digit());
+    if !dashless && !matches!(chars.next(), Some('-' | '/')) {
         return false;
     }
     let rest = chars.as_str().as_bytes();
@@ -1717,6 +1748,15 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
+                PostcodeMode::Bb => {
+                    let norm = crate::build::norm_num(raw);
+                    if seg_has_text && is_no_number(&norm) {
+                        out.nums.push((norm, 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
                 PostcodeMode::Tr => {
                     if is_tr_street_number(t, next) {
                         out.text.push_str(t);
@@ -1753,6 +1793,17 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     skip_next = true;
                     attach_letter = false;
                     attach_block = false;
+                    continue;
+                }
+            }
+            // "79 А": a Cyrillic letter after the number, when nothing but numbers follow
+            if attach_letter && next.is_none_or(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
+                let mut cs = t.chars();
+                if let (Some(c @ '\u{0400}'..='\u{04FF}'), None) = (cs.next(), cs.next()) {
+                    if let Some((num, _)) = out.nums.last_mut() {
+                        num.extend(c.to_lowercase());
+                    }
+                    attach_letter = false;
                     continue;
                 }
             }
@@ -1851,7 +1902,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 // so the ordinal number is never mistaken for a house number (#64).
                 if (1..=3).contains(&lead) && ntok.as_bytes().get(lead) == Some(&b'-') {
                     let suf = &ntok[lead + 1..];
-                    if is_hyphen_ordinal_suffix(suf) || (mode == PostcodeMode::Bg && is_bg_ordinal_suffix(suf)) {
+                    if is_hyphen_ordinal_suffix(suf) || is_cyrillic_ordinal_suffix(suf) || is_feminine_ordinal(&tokens, idx, suf) {
                         out.text.push_str(&ntok[..lead]);
                         out.text.push(' ');
                         out.text.push_str(suf);
@@ -2715,7 +2766,7 @@ pub fn state_abbr_matches(cc: &str, abbr: &str, state_name: &str) -> bool {
 }
 
 /// Whether `suf` after `<digits>-` is an ordinal suffix used in numbered street names (Lithuanian `3-ioji`,
-/// `3-oji`, `1-asis`, `3-iasis`; English `1-st`, `2-nd`, `3-rd`, `4-th`; French `1-er`, `2-eme`; Cyrillic
+/// `3-oji`, `1-asis`, `3-iasis`, `1-osios`; Polish `15-go`; English `1-st`, `2-nd`, `3-rd`, `4-th`; French `1-er`, `2-eme`; Cyrillic
 /// `3-я`, `2-й`, `3-ая`, `2-ой`). Excludes nouns like Japanese `3-chome` and numeric ranges like `12-14`.
 fn is_hyphen_ordinal_suffix(suf: &str) -> bool {
     if suf.is_empty() || suf.len() > 8 {
@@ -2728,6 +2779,9 @@ fn is_hyphen_ordinal_suffix(suf: &str) -> bool {
             | "ioji"
             | "asis"
             | "iasis"
+            | "osios"
+            | "iosios"
+            | "go"
             | "st"
             | "nd"
             | "rd"

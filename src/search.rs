@@ -1823,7 +1823,10 @@ fn run(
     let t1 = std::time::Instant::now();
     // a number that is part of a name ("5th Avenue", "Straße des 17. Juni")
     let dict = s.dict();
-    let num_word: Vec<u32> = nums.iter().map(|n| dict.find(&n.0).unwrap_or(NONE)).collect();
+    // (not the "3" at the end of "3-й провулок 3": the text has that number already, this one is the house)
+    let last_short = nums.iter().rposition(|n| (1..=3).contains(&n.1));
+    let is_house = |k: usize, n: &str| Some(k) == last_short && words.contains(&n);
+    let num_word: Vec<u32> = nums.iter().enumerate().map(|(k, n)| dict.find(&n.0).filter(|_| !is_house(k, &n.0)).unwrap_or(NONE)).collect();
     let has_num_word = num_word.iter().any(|&w| w != NONE);
     // Synthetic postcode postings (`\x1f<norm_pc>`): O(1) Bloom check + zero-alloc dict lookup.
     // On older shards without postcode postings this skips immediately via the Bloom filter.
@@ -3162,8 +3165,8 @@ fn run(
             if e.kind == 2 && e.hnr != NONE && digits > 0 && (digits <= 3 || !postcode.is_empty() || nums.len() >= 2) {
                 unmatched_hnr += 1;
             }
-            // ("S/N" says that there is no number to find)
-            if q != text::NO_NUMBER {
+            // ("S/N" and "bb" say that there is no number to find)
+            if !text::is_no_number(q) {
                 missing += 1;
             }
         }
