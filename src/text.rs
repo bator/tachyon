@@ -1296,6 +1296,35 @@ fn is_code_of_parts(t: &str) -> bool {
     t.contains('/') || t.matches(['-', ':']).count() > 1
 }
 
+/// Words before a house number in Africa.
+const AFRICAN_LABELS: &[&str] = &[
+    "plot",
+    "shop",
+    "unit",
+    "villa",
+    "loja",
+    "stand",
+    "porte",
+    "chalet",
+    "cottage",
+    "immeuble",
+    "bâtiment",
+    "flat",
+    "block",
+    "blok",
+    "bloc",
+    "bloco",
+    "house",
+    "room",
+];
+
+/// Labels that also end the name of an object or a street ("Police Barracks House 4", "Makeni Villa"): a house number only
+/// before the street.
+fn is_part_label(t: &str) -> bool {
+    let word = t.trim_end_matches(|c: char| !c.is_alphabetic()).to_lowercase();
+    matches!(word.as_str(), "block" | "blok" | "bloc" | "bloco" | "house" | "room" | "villa")
+}
+
 /// The house number that `t` is in Africa, normalised: "J132", "IP48", "E49/13", "MKS/KSN/2012". Four letters or more
 /// before the digits are a name ("Area25").
 fn african_num(t: &str) -> Option<String> {
@@ -1746,6 +1775,19 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     attach_block = false;
                     continue;
                 }
+                // ("Plot 16 Okodi Road", "Via Luanda Sul, Loja 104")
+                if let Some((n, two)) = labelled_num(t, next, AFRICAN_LABELS).filter(|_| out.nums.is_empty()) {
+                    let after = tokens.len() - idx - 1 - usize::from(two);
+                    let alone = after == 0 && idx == 0 && out.comma_at.is_some_and(|at| at == out.text.len());
+                    if (idx == 0 && after > 1) || (idx > 1 && seg_has_text && !is_part_label(t)) || alone {
+                        let label: String = t.chars().take_while(|c| c.is_alphabetic()).collect();
+                        out.nums.push((crate::build::norm_num(&format!("{label}{n}")), 0));
+                        skip_next = two;
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
                 // ("MNY/BWN 371 Bwawani")
                 let two =
                     next.filter(|n| t.contains('/') && !t.ends_with(|c: char| c.is_ascii_digit()) && n.bytes().all(|b| b.is_ascii_digit()));
@@ -1763,7 +1805,15 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         None if idx == 0 => {
                             (after > 0 && parts) || (after > 1 && (t.len() > 4 || !next.is_some_and(is_en_numbered_street_kind)))
                         }
-                        None => seg_has_text && after == 0 && (parts || ends_comma || idx > 1) && !is_road_word(tokens[idx - 1]),
+                        None => {
+                            // ("Rua 49 E72 Luanda" and "Kuanza F30 Luanda", but "Rua A12 Luanda" and "Block A12 Market Road")
+                            let before_town = after > 0
+                                && !t.contains('-')
+                                && !next.is_some_and(|n| is_en_numbered_street_kind(n) || n.contains(|c: char| c.is_ascii_digit()));
+                            seg_has_text
+                                && (before_town || (after == 0 && (parts || ends_comma || idx > 1)))
+                                && !is_road_word(tokens[idx - 1])
+                        }
                         // ("Rua Direita, A12, Luanda")
                         Some(at) => tokens.len() == 1 && at == out.text.len(),
                     };
@@ -3664,6 +3714,31 @@ mod tests {
         let p = parse_for("Sveavägen 50, 111 22 Stockholm", PostcodeMode::Spaced5);
         assert_eq!(p.nums, vec![("50".to_string(), 2), ("11122".to_string(), 0)]);
     }
+    #[test]
+    fn african_labels_and_numbers_before_the_town() {
+        for (query, number) in [
+            ("Plot 16 Okodi Road, Soroti", "plot16"),
+            ("Lugard Road Plot 5, Fort Portal", "plot5"),
+            ("Via Luanda Sul, Loja 104, Talatona", "loja104"),
+            ("rua 49 e72 luanda", "e72"),
+            ("kuanza f30 luanda", "f30"),
+            ("Villa 12 Rue de Thiong, Dakar", "villa12"),
+        ] {
+            let nums: Vec<_> = parse_for(query, PostcodeMode::Africa).nums.into_iter().map(|n| n.0).collect();
+            assert!(nums.iter().any(|n| n == number), "{query}: {nums:?}");
+        }
+        for name in [
+            "Class Room Block 1, Dar es Salaam",
+            "Makeni Villa 184/16, Lusaka",
+            "KN 5 Road, Kigali",
+            "KG 9 Ave Kigali",
+            "Hann Maristes HB-242 A22",
+        ] {
+            let nums: Vec<_> = parse_for(name, PostcodeMode::Africa).nums.into_iter().map(|n| n.0).collect();
+            assert!(!nums.iter().any(|n| ["block1", "villa18416", "kn5", "kg9", "hb242"].contains(&n.as_str())), "{name}: {nums:?}");
+        }
+    }
+
     #[test]
     fn african_house_numbers_streets_and_postcodes() {
         let parsed = |q: &str, mode| {
