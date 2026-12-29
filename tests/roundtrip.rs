@@ -7750,3 +7750,71 @@ fn rural_streets_without_city_or_postcode_do_not_merge_country_wide() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn african_house_numbers_streets_and_postcodes() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-africa", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cases = [
+        ("zw", 7201, "Chitungwiza Road", "J132", "", "Chitungwiza", 31.07, -18.01),
+        ("zw", 7202, "Lemon Drive", "12", "", "Ruwa", 31.24, -17.89),
+        ("tz", 7203, "Kisiwani", "MKS/KSN/2012", "33385", "Dar es Salaam", 39.25, -6.77),
+        ("bj", 7204, "Rue 12.275", "181", "", "Cotonou", 2.43, 6.37),
+        ("gh", 7205, "Mallam Kamka Street", "E49/13", "GA-216-2036", "Accra", -0.20, 5.57),
+        ("gh", 7206, "Capybara Street", "12", "GD-110-6313", "Accra", -0.18, 5.65),
+        ("ma", 7207, "Avenue Mohamed Addou", "10", "11030", "Salé", -6.80, 34.03),
+    ];
+    for cc in ["zw", "tz", "bj", "gh", "ma"] {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for (_, id, street, hn, pc, city, lon, lat) in cases.into_iter().filter(|c| c.0 == cc) {
+            let place = |osm_id, kind| Place {
+                osm_type: b'W',
+                osm_id,
+                kind,
+                city: city.into(),
+                postcode: pc.into(),
+                lon,
+                lat,
+                cc: cc.into(),
+                ..Default::default()
+            };
+            b.add(&Place {
+                names: vec![street.into()],
+                importance: 0.1,
+                key: "highway".into(),
+                value: "residential".into(),
+                ..place(id, Kind::Street)
+            });
+            b.add(&Place {
+                street: street.into(),
+                housenumber: hn.into(),
+                key: "place".into(),
+                value: "house".into(),
+                ..place(id + 1000, Kind::House)
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    for (q, want_street, want_hn) in [
+        ("J132 Chitungwiza Road, Chitungwiza", "Chitungwiza Road", "J132"),
+        ("j132 chitungwiza rd, chitungwiza", "Chitungwiza Road", "J132"),
+        ("12 Lemon Dr, Ruwa", "Lemon Drive", "12"),
+        ("MKS/KSN/2012 Kisiwani, 33385 Dar es Salaam", "Kisiwani", "MKS/KSN/2012"),
+        ("181 Rue 12.275, Cotonou", "Rue 12.275", "181"),
+        ("E49/13 Mallam Kamka Street, Accra GA-216-2036", "Mallam Kamka Street", "E49/13"),
+        ("12 Capybara St, Accra GD-110-6313", "Capybara Street", "12"),
+        ("10 Av. Mohamed Addou, 11030 Salé", "Avenue Mohamed Addou", "10"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some(want_street), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some(want_hn), "{q}: {v}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2969,7 +2969,7 @@ fn run(
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
             // Musterstraße 47") is then not one still being typed, or it could never be interpolated.
             let typing = !last_text && !p.interpolate && k == nums.len() - 1;
-            if digits == 0 && !text::is_text_house_number(q) {
+            if digits == 0 && !text::is_house_number_in(q, &s.meta.cc) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits). A house number is never
                 // read from it; entries without a postcode neither gain nor lose.
                 let tail = postcode_tail(q);
@@ -3685,7 +3685,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
         let typing = !last_text && !p.interpolate && k + 1 == nums.len();
-        if digits == 0 && !text::is_text_house_number(q) {
+        if digits == 0 && !text::is_house_number_in(q, &s.meta.cc) {
             if !postcode.is_empty() {
                 let tail = postcode_tail(q);
                 if postcode == q.as_str() {
