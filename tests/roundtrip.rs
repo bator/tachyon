@@ -4424,7 +4424,7 @@ fn a_damaged_v4_layout_is_refused_or_read_as_nothing() {
 
     // a v4 shard of the layout before (no revision in its meta, or another one)
     let (_, meta, meta_len) = section_of(&good, Sec::Meta);
-    let at = meta + good[meta..meta + meta_len].windows(8).position(|w| w == b"\"rev\":2}").expect("rev in meta");
+    let at = meta + good[meta..meta + meta_len].windows(7).position(|w| w == b"\"rev\":2").expect("rev in meta");
     let mut f = good.clone();
     f[at + 6] = b'0';
     refused("rev-0", &f, "layout revision 0");
@@ -10552,6 +10552,638 @@ fn wave4_hn_postings_prefix_routing_and_audit_guards() {
     }
     for no in ["St.", "st", "Grand", "Gate", "Park", "Place", "Zürich", "Oslo"] {
         assert!(!text::is_street_kind_raw(no), "is_street_kind_raw({no:?}) must be false");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave5_precision_e7_zeros_hn_and_routing_guards() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-wave5", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Sub-metre 1e7 reverse precision + antimeridian +/-179.9 deg (no i32 overflow in debug!) + corrupt coord_scale
+    let mut b_nl = Builder::new("nl", text::country_langs("nl"));
+    b_nl.add(&Place {
+        osm_type: b'N',
+        osm_id: 1001,
+        kind: Kind::House,
+        street: "Minkade".into(),
+        housenumber: "29".into(),
+        city: "Amsterdam".into(),
+        cc: "nl".into(),
+        lon: 4.8951681,
+        lat: 52.3702157,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Adjacent entrance 0.4 m east — identical at 1e5, strictly distinct at 1e7!
+    b_nl.add(&Place {
+        osm_type: b'N',
+        osm_id: 1002,
+        kind: Kind::House,
+        street: "Minkade".into(),
+        housenumber: "31".into(),
+        city: "Amsterdam".into(),
+        cc: "nl".into(),
+        lon: 4.8951740,
+        lat: 52.3702157,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_nl.finish(&dir.join("nl.idx"), "test").unwrap();
+
+    let s_nl = tachyon::format::Shard::open(&dir.join("nl.idx")).unwrap();
+    assert_eq!(s_nl.coord_scale(), tachyon::format::COORD_SCALE_E7);
+    s_nl.verify_tables(&dir.join("nl.idx")).unwrap();
+    let w_nl = World::open(&dir.join("nl.idx")).unwrap();
+    let r29 = w_nl.reverse(4.8951681, 52.3702157, 1, 0.05);
+    let j29: serde_json::Value = serde_json::from_str(&w_nl.photon_json(&r29, "en")).unwrap();
+    assert_eq!(j29["features"][0]["properties"]["housenumber"].as_str(), Some("29"), "1e7 exact point 29: {j29}");
+    let r31 = w_nl.reverse(4.8951740, 52.3702157, 1, 0.05);
+    let j31: serde_json::Value = serde_json::from_str(&w_nl.photon_json(&r31, "en")).unwrap();
+    assert_eq!(j31["features"][0]["properties"]["housenumber"].as_str(), Some("31"), "1e7 exact point 31 (0.4m away): {j31}");
+
+    // Antimeridian span across -179.95 .. +179.95 (3.599e9 > i32::MAX) must build & read back exact at 1e7!
+    let mut b_am = Builder::new("us", text::country_langs("us"));
+    b_am.add(&Place {
+        osm_type: b'N',
+        osm_id: 2001,
+        kind: Kind::House,
+        street: "Mink Farm Road".into(),
+        housenumber: "10".into(),
+        city: "Adak".into(),
+        cc: "us".into(),
+        lon: -179.9512345,
+        lat: 51.8812345,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_am.add(&Place {
+        osm_type: b'N',
+        osm_id: 2002,
+        kind: Kind::House,
+        street: "East Aleutian Way".into(),
+        housenumber: "20".into(),
+        city: "Attu".into(),
+        cc: "us".into(),
+        lon: 179.9512345,
+        lat: 52.8812345,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Also pad us.idx with more entries so it is larger than nl.idx (testing hn_pair_match priority!)
+    for k in 0..20u32 {
+        b_am.add(&Place {
+            osm_type: b'N',
+            osm_id: 2100 + k as u64,
+            kind: Kind::House,
+            street: format!("Mink Creek Road {k}"),
+            housenumber: format!("{}", 100 + k),
+            city: "Boise".into(),
+            cc: "us".into(),
+            lon: -116.2 + k as f64 * 0.001,
+            lat: 43.6,
+            key: "place".into(),
+            value: "house".into(),
+            ..Default::default()
+        });
+    }
+    b_am.finish(&dir.join("us.idx"), "test").unwrap();
+    let s_us = tachyon::format::Shard::open(&dir.join("us.idx")).unwrap();
+    s_us.verify_tables(&dir.join("us.idx")).unwrap();
+    assert_eq!(s_us.meta.hot.x, 32, "antimeridian span needs 32 bits at 1e7");
+    let w_us = World::open(&dir.join("us.idx")).unwrap();
+    let r_east = w_us.reverse(179.9512345, 52.8812345, 1, 0.1);
+    let je: serde_json::Value = serde_json::from_str(&w_us.photon_json(&r_east, "en")).unwrap();
+    assert_eq!(je["features"][0]["properties"]["housenumber"].as_str(), Some("20"), "antimeridian +179.95 exact: {je}");
+    let coords = je["features"][0]["geometry"]["coordinates"].as_array().unwrap();
+    assert!((coords[0].as_f64().unwrap() - 179.9512345).abs() < 1e-6, "exact lon preserved: {coords:?}");
+
+    // Corrupt coord_scale in Meta JSON must be refused fail-closed on Shard::open
+    let mut corrupt = std::fs::read(dir.join("nl.idx")).unwrap();
+    let needle = b"\"coord_scale\":10000000";
+    let pos = corrupt.windows(needle.len()).position(|w| w == needle).expect("coord_scale in meta");
+    corrupt[pos + 14..pos + 22].copy_from_slice(b"99999999");
+    let bad_path = dir.join("bad_scale.idx");
+    std::fs::write(&bad_path, &corrupt).unwrap();
+    let err = tachyon::format::Shard::open(&bad_path).err().expect("corrupt coord_scale must fail");
+    assert!(err.contains("unsupported coordinate scale"), "unexpected error: {err}");
+    let _ = std::fs::remove_file(&bad_path);
+
+    // 2. Leading zeros preserved globally (MX 012 + fallback 12 -> 012), Cortada 34 bis 1338 (AR), 87 D7 (RO), 4號 (TW)
+    let mut b_mx = Builder::new("mx", text::country_langs("mx"));
+    b_mx.add(&Place {
+        osm_type: b'N',
+        osm_id: 3001,
+        kind: Kind::House,
+        street: "Blvd. Loma Real Manzana".into(),
+        housenumber: "012".into(),
+        city: "Naucalpan".into(),
+        cc: "mx".into(),
+        lon: -99.23,
+        lat: 19.48,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_mx.finish(&dir.join("mx.idx"), "test").unwrap();
+
+    let mut b_ar = Builder::new("ar", text::country_langs("ar"));
+    for &(st, id, lon) in &[("Cortada 9 bis", 3101u64, -61.51), ("Cortada 34 bis", 3102u64, -61.52)] {
+        b_ar.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: st.into(),
+            housenumber: "1338".into(),
+            city: "Las Parejas".into(),
+            cc: "ar".into(),
+            lon,
+            lat: -32.68,
+            key: "place".into(),
+            value: "house".into(),
+            ..Default::default()
+        });
+    }
+    b_ar.finish(&dir.join("ar.idx"), "test").unwrap();
+
+    let mut b_ro = Builder::new("ro", text::country_langs("ro"));
+    b_ro.add(&Place {
+        osm_type: b'N',
+        osm_id: 3201,
+        kind: Kind::House,
+        street: "Drumul Dealu Bradului".into(),
+        housenumber: "87".into(),
+        city: "București".into(),
+        cc: "ro".into(),
+        lon: 26.120,
+        lat: 44.380,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_ro.add(&Place {
+        osm_type: b'N',
+        osm_id: 3202,
+        kind: Kind::House,
+        street: "Drumul Dealu Bradului".into(),
+        housenumber: "87 D7".into(),
+        city: "București".into(),
+        cc: "ro".into(),
+        lon: 26.125,
+        lat: 44.380,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_ro.finish(&dir.join("ro.idx"), "test").unwrap();
+
+    let mut b_tw = Builder::new("tw", text::country_langs("tw"));
+    b_tw.add(&Place {
+        osm_type: b'N',
+        osm_id: 3301,
+        kind: Kind::House,
+        street: "國中路".into(),
+        housenumber: "4".into(),
+        city: "新北市".into(),
+        cc: "tw".into(),
+        lon: 121.41,
+        lat: 25.01,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_tw.add(&Place {
+        osm_type: b'N',
+        osm_id: 3302,
+        kind: Kind::House,
+        street: "國中路".into(),
+        housenumber: "4號".into(),
+        city: "新北市".into(),
+        cc: "tw".into(),
+        lon: 121.45,
+        lat: 25.01,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_tw.finish(&dir.join("tw.idx"), "test").unwrap();
+
+    // 3. Finland trailing-country typo ("Suolati, Finland" -> town Suolahti, NOT street Suolatie!)
+    let mut b_fi = Builder::new("fi", text::country_langs("fi"));
+    b_fi.add(&Place {
+        osm_type: b'N',
+        osm_id: 3401,
+        kind: Kind::Place,
+        names: vec!["Suolahti".into()],
+        cc: "fi".into(),
+        lon: 25.85,
+        lat: 62.56,
+        importance: 0.45,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_fi.add(&Place {
+        osm_type: b'W',
+        osm_id: 3402,
+        kind: Kind::Street,
+        names: vec!["Suolatie".into()],
+        city: "Helsinki".into(),
+        cc: "fi".into(),
+        lon: 24.94,
+        lat: 60.17,
+        importance: 0.15,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    b_fi.finish(&dir.join("fi.idx"), "test").unwrap();
+
+    // 4. AU alt_name ("Gisborne") must NOT beat NZ exact city ("Gisborne") on "Main Road 50, Gisborne"
+    let mut b_au = Builder::new("au", text::country_langs("au"));
+    b_au.add(&Place {
+        osm_type: b'W',
+        osm_id: 3501,
+        kind: Kind::Street,
+        names: vec!["Main Road".into(), "Gisborne".into()],
+        city: "Riddells Creek".into(),
+        state: "Victoria".into(),
+        cc: "au".into(),
+        lon: 144.68,
+        lat: -37.46,
+        importance: 0.10,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    b_au.add(&Place {
+        osm_type: b'N',
+        osm_id: 3502,
+        kind: Kind::House,
+        street: "Main Road".into(),
+        housenumber: "50".into(),
+        city: "Riddells Creek".into(),
+        state: "Victoria".into(),
+        cc: "au".into(),
+        lon: 144.68,
+        lat: -37.46,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_au.finish(&dir.join("au.idx"), "test").unwrap();
+
+    let mut b_nz = Builder::new("nz", text::country_langs("nz"));
+    b_nz.add(&Place {
+        osm_type: b'N',
+        osm_id: 3601,
+        kind: Kind::House,
+        street: "Main Road".into(),
+        housenumber: "50".into(),
+        city: "Gisborne".into(),
+        cc: "nz".into(),
+        lon: 178.01,
+        lat: -38.66,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_nz.finish(&dir.join("nz.idx"), "test").unwrap();
+
+    // 5. World shard: New Grove (own-name multi-word prefix) beats Grafton in New South Wales
+    let mut b_w = Builder::new("world", text::ALL_LANGS);
+    b_w.add(&Place {
+        osm_type: b'N',
+        osm_id: 4001,
+        kind: Kind::Place,
+        names: vec!["Grafton".into()],
+        state: "New South Wales".into(),
+        cc: "au".into(),
+        lon: 152.93,
+        lat: -29.69,
+        importance: 0.48,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_w.add(&Place {
+        osm_type: b'N',
+        osm_id: 4002,
+        kind: Kind::Place,
+        names: vec!["New Grove".into()],
+        cc: "mu".into(),
+        lon: 57.61,
+        lat: -20.41,
+        importance: 0.25,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_w.add(&Place {
+        osm_type: b'N',
+        osm_id: 4003,
+        kind: Kind::Place,
+        names: vec!["Gisborne".into()],
+        cc: "nz".into(),
+        lon: 178.01,
+        lat: -38.66,
+        importance: 0.45,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_w.add(&Place {
+        osm_type: b'N',
+        osm_id: 4004,
+        kind: Kind::Place,
+        names: vec!["Gisborne".into()],
+        state: "Victoria".into(),
+        cc: "au".into(),
+        lon: 144.59,
+        lat: -37.49,
+        importance: 0.35,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    b_w.finish(&dir.join("world.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let top_props = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "expected hit for {q:?}");
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        v["features"][0]["properties"].clone()
+    };
+
+    // Leading zero exact & omitted-zero fallback
+    let p = top_props("Blvd. Loma Real Manzana 012, Naucalpan");
+    assert_eq!(p["housenumber"].as_str(), Some("012"), "exact leading zero 012: {p}");
+    let p = top_props("Blvd. Loma Real Manzana 12, Naucalpan");
+    assert_eq!(p["housenumber"].as_str(), Some("012"), "omitted zero fallback 12 -> 012: {p}");
+
+    // Street number + bis + house number ("Cortada 34 bis 1338, Las Parejas")
+    let p = top_props("Cortada 34 bis 1338, Las Parejas");
+    assert_eq!(p["street"].as_str(), Some("Cortada 34 bis"), "Cortada 34 bis: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("1338"), "Cortada 34 bis 1338: {p}");
+
+    // Alphanumeric block code right before comma ("Drumul Dealu Bradului 87 D7, București")
+    let p = top_props("Drumul Dealu Bradului 87 D7, București");
+    assert_eq!(p["housenumber"].as_str(), Some("87 D7"), "87 D7 block match: {p}");
+
+    // CJK suffix tie-break ("國中路 4號, 新北市" prefers 4號 over bare 4)
+    let p = top_props("國中路 4號, 新北市");
+    assert_eq!(p["housenumber"].as_str(), Some("4號"), "CJK 4號 tie-break: {p}");
+
+    // Trailing country qualifier appends space so town typo resolves instead of prefix street
+    let p = top_props("Suolati, Finland");
+    assert_eq!(p["name"].as_str(), Some("Suolahti"), "Suolati, Finland -> Suolahti: {p}");
+
+    // Comma query does not award landmark full-name bonus to AU alt_name over NZ exact city
+    let p = top_props("Main Road 50, Gisborne");
+    assert_eq!(p["countrycode"].as_str(), Some("NZ"), "Main Road 50, Gisborne -> NZ: {p}");
+
+    // Multi-word live settlement prefix prefers own-name match over state+name match
+    let p = top_props("New Gr");
+    assert_eq!(p["name"].as_str(), Some("New Grove"), "New Gr -> New Grove over Grafton NSW: {p}");
+
+    // hn_pair_match routes "29 Mink" to smaller nl.idx ahead of larger us.idx with no house 29
+    let p = top_props("29 Mink");
+    assert_eq!(p["countrycode"].as_str(), Some("NL"), "29 Mink -> NL via hn_pair_match: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("29"), "29 Mink house: {p}");
+
+    // Audit #1: Korean parenthesized floor/unit segment must NEVER panic on UTF-8 char boundary
+    let parsed_kr = text::parse_for("Teheran-ro 12, (2층), Seoul", text::PostcodeMode::Default);
+    assert!(parsed_kr.nums.iter().any(|(n, _)| n == "12"), "Korean (2층) parsed safely: {parsed_kr:?}");
+    let parsed_kr2 = text::parse_for("Teheran-ro 12, (B1호) (강남구), Seoul", text::PostcodeMode::Default);
+    assert!(parsed_kr2.nums.iter().any(|(n, _)| n == "12"), "Korean (B1호) parsed safely: {parsed_kr2:?}");
+
+    // Audit #5: tight comma without space before postcodes/states must NOT be deleted
+    for (q, must_keep) in [
+        ("Hauptstraße 12,10115, Berlin", "10115"),
+        ("Main St 12,90210 CA", "90210"),
+        ("Main St 12,10001 NY, US", "10001"),
+        ("Kalverstraat 10,1012 NX, Amsterdam", "1012nx"),
+        ("Marszałkowska 10,00-001, Warszawa", "00001"),
+        ("Rua X 10,01310-100, São Paulo", "01310100"),
+    ] {
+        let mode = if q.contains("NX") {
+            text::PostcodeMode::Nl
+        } else if q.contains("90210") || q.contains("10001") {
+            text::PostcodeMode::Us
+        } else {
+            text::PostcodeMode::Default
+        };
+        let pq = text::parse_for(q, mode);
+        assert!(pq.nums.iter().any(|(n, _)| n == must_keep), "{q:?} must keep postcode {must_keep}: {pq:?}");
+    }
+    // Genuine tight multi-housenumbers MUST still collapse cleanly
+    let pq_uy = text::parse_for("Doctor Martín C. Martínez 1675,1675 BIS, Montevideo", text::PostcodeMode::Default);
+    assert_eq!(pq_uy.nums.len(), 1, "1675,1675 BIS must collapse to 1675: {pq_uy:?}");
+    assert_eq!(pq_uy.nums[0].0, "1675");
+
+    // Audit #2 & #7: <City> <Postcode>, <CompoundStreet> <House> and leading-zero unit house "07 D7"
+    let mut b_de = Builder::new("de", text::country_langs("de"));
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 5001,
+        kind: Kind::House,
+        street: "Friedrichstraße".into(),
+        housenumber: "10".into(),
+        postcode: "10115".into(),
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.388,
+        lat: 52.525,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 5002,
+        kind: Kind::House,
+        street: "Friedrichstraße".into(),
+        housenumber: "07 D7".into(),
+        postcode: "10115".into(),
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.389,
+        lat: 52.526,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 5003,
+        kind: Kind::House,
+        street: "Graben".into(),
+        housenumber: "5".into(),
+        postcode: "1010".into(),
+        city: "Wien".into(),
+        cc: "de".into(),
+        lon: 16.369,
+        lat: 48.209,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Audit R2 #2 & #3: <City>, <StreetWithoutKind> <House> ("Wien, Graben 5") with decoy city-named street,
+    // and <City> <4-digit-PC>, <StreetWithoutKind> ("Wien 1010, Graben") without false `swapped_street` penalty.
+    b_de.add(&Place {
+        osm_type: b'R',
+        osm_id: 5004,
+        kind: Kind::Place,
+        names: vec!["Wien".into()],
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: 16.373,
+        lat: 48.208,
+        importance: 0.7,
+        key: "place".into(),
+        value: "city".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 5005,
+        kind: Kind::House,
+        street: "Wien".into(),
+        housenumber: "5".into(),
+        postcode: "9999".into(),
+        city: "Othertown".into(),
+        cc: "at".into(),
+        lon: 15.0,
+        lat: 47.0,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Audit R4 #3 & #4: `without_comma_segments` passes aligned `sub_q` metadata AND numbered-district
+    // place-first queries match post-comma numbered street names (`"Wien 1, Am 17. Juni 5"`).
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 5006,
+        kind: Kind::House,
+        street: "Am 17. Juni".into(),
+        housenumber: "5".into(),
+        postcode: "1010".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: 16.370,
+        lat: 48.209,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_de.add(&Place {
+        osm_type: b'N',
+        osm_id: 5007,
+        kind: Kind::House,
+        street: "Am 17. Juni".into(),
+        housenumber: "17".into(),
+        postcode: "1010".into(),
+        city: "Wien".into(),
+        cc: "at".into(),
+        lon: 16.371,
+        lat: 48.209,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_de.finish(&dir.join("audit_de.idx"), "test").unwrap();
+    let w_de = World::open(&dir.join("audit_de.idx")).unwrap();
+    for (q, want_st, want_hn) in [
+        ("Berlin 10115, Friedrichstraße 10", "Friedrichstraße", "10"),
+        ("Wien 1010, Graben 5", "Graben", "5"),
+        ("Wien 1, Graben 5", "Graben", "5"),
+        ("Wien, Graben 5", "Graben", "5"),
+        ("Graben, 5, Wien", "Graben", "5"),
+        ("Acme Holding Suite 4, Wien, Graben 5", "Graben", "5"),
+        ("Acme Global Holdings GmbH, Graben 5, Wien", "Graben", "5"),
+        ("Wien 1, Am 17. Juni 5", "Am 17. Juni", "5"),
+        ("Friedrichstraße 07 D7, Berlin", "Friedrichstraße", "07 D7"),
+    ] {
+        let hits = w_de.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        assert!(!hits.is_empty(), "{q} must return a hit");
+        let v: serde_json::Value = serde_json::from_str(&w_de.photon_json(&hits, "de")).unwrap();
+        let pr = &v["features"][0]["properties"];
+        assert_eq!(pr["street"].as_str(), Some(want_st), "{q}: {pr}");
+        assert_eq!(pr["housenumber"].as_str(), Some(want_hn), "{q}: {pr}");
+    }
+    let hits_graben = w_de.search(&Query { q: "Wien 1010, Graben".into(), limit: 3, typos: true, ..Default::default() });
+    let v_graben: serde_json::Value = serde_json::from_str(&w_de.photon_json(&hits_graben, "de")).unwrap();
+    assert_eq!(
+        v_graben["features"][0]["properties"]["name"].as_str(),
+        Some("Graben"),
+        "Wien 1010, Graben must not suffer swapped_street penalty: {v_graben}"
+    );
+    // Audit R5 #2: `without_comma_segments` preserves trailing whitespace so completed/country-stripped
+    // queries (`"Acme Holding, Graben 5, Wie "`) never degrade into live-prefix matches (`"Wien"`).
+    let hits_tws =
+        w_de.search(&Query { q: "Acme Global Holdings GmbH, Graben 5, Wie ".into(), limit: 3, typos: true, ..Default::default() });
+    assert!(hits_tws.is_empty(), "trailing whitespace on without_comma_segments must not prefix-expand 'Wie ' to 'Wien': {hits_tws:?}");
+
+    // Audit R2 #6 & R3 #5: letter-dash-digit & asia_letter_num accept 1..=3 digits ("E-20", "B123") and reject 4 digits ("D-1234", "B1234")
+    let pq_e20 = text::parse_for("Pasaje Reimu E-20, Puerto Varas", text::PostcodeMode::Default);
+    assert!(pq_e20.nums.iter().any(|(n, _)| n == "e20"), "E-20 must parse as house number: {pq_e20:?}");
+    assert!(text::is_house_number_in("e20", "cl"));
+    let pq_d1234 = text::parse_for("Pasaje Reimu D-1234, Puerto Varas", text::PostcodeMode::Default);
+    assert!(!pq_d1234.nums.iter().any(|(n, _)| n == "d1234"), "D-1234 must not leak as rejected 0-digit postcode: {pq_d1234:?}");
+    let pq_b123 = text::parse_for("Block 10 B123, Karachi", text::PostcodeMode::Asia);
+    assert!(pq_b123.nums.iter().any(|(n, _)| n == "b123"), "B123 must parse as house number: {pq_b123:?}");
+    let pq_b1234 = text::parse_for("Street Name B1234, Sector 7, Karachi", text::PostcodeMode::Asia);
+    assert!(!pq_b1234.nums.iter().any(|(n, _)| n == "b1234"), "B1234 must not leak as rejected 0-digit postcode: {pq_b1234:?}");
+
+    // Audit #8 & R2 LOW #1: reverse co-located tie-breaking is order-independent across >= 3 ranks AND consistent for limit=1..3
+    let mut b_rev = Builder::new("kr", text::country_langs("kr"));
+    for &(id, hn, lon, lat) in &[
+        (6001u64, "2층", 127.0000000, 37.5000000),
+        (6002u64, "06-01", 127.0000000, 37.5000000),
+        (6003u64, "6", 127.0000000, 37.5000000),
+        // Two opposite-side houses 40 m apart, equidistant (20 m) from (127.01, 37.50)
+        (6004u64, "2층", 127.0100000, 37.5001800),
+        (6005u64, "9", 127.0100000, 37.4998199),
+    ] {
+        b_rev.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: "테헤란로".into(),
+            housenumber: hn.into(),
+            city: "서울특별시".into(),
+            cc: "kr".into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            ..Default::default()
+        });
+    }
+    b_rev.finish(&dir.join("audit_kr.idx"), "test").unwrap();
+    let w_rev = World::open(&dir.join("audit_kr.idx")).unwrap();
+    for lim in [1usize, 2, 3] {
+        let rh = w_rev.reverse(127.0000000, 37.5000000, lim, 0.05);
+        let rj: serde_json::Value = serde_json::from_str(&w_rev.photon_json(&rh, "en")).unwrap();
+        let hns: Vec<&str> = rj["features"].as_array().unwrap().iter().filter_map(|f| f["properties"]["housenumber"].as_str()).collect();
+        assert_eq!(hns[0], "6", "limit={lim} must consistently rank plain house '6' first: {rj}");
+        if lim == 3 {
+            assert_eq!(hns, vec!["6", "06-01", "2층"], "3-way co-located rank ordering must be strictly transitive: {rj}");
+        }
     }
 
     let _ = std::fs::remove_dir_all(&dir);

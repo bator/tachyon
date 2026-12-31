@@ -59,7 +59,7 @@ affected.
 - **Front-coded strings**: sorted strings in blocks of 16. The first of a block is written in full, every other
   one as the number of bytes it shares with the string before it and the bytes that follow. A table has the offset
   of every block. Finding a string is a binary search over the blocks' first strings and a walk through one block.
-- **Coordinates**: units of 0.00001 degrees (about a metre), counted from the shard's south-west corner.
+- **Coordinates**: units of 0.0000001 degrees (`coord_scale = 10_000_000`, about 1.1 cm, matching OpenStreetMap's native 7-decimal precision), counted from the shard's south-west corner. Legacy format 3/4 shards without `coord_scale` in `Meta` default to `100_000` (0.00001 degrees) and remain 100% readable alongside `1e7` shards.
 
 ## Sections
 
@@ -71,7 +71,7 @@ affected.
 | Word masks | per word, which letters it has, one bit each; revision 2 folds the 64 bits onto 32 (`m \| m >> 32`), so a bit stands for one or two letters and the typo filter can only let more words through, never fewer | 4 bytes a word (revision 1: 8), padded to a whole 8 bytes |
 | Word pairs | per word, which pairs of neighbouring letters it has, hashed onto 64 bits | 8 bytes a word |
 | Word lengths | per word, its length in characters | 1 byte a word |
-| Postings | per word, the entries that carry it in a name, in what their kind is called or in their street, in rank order (plus synthetic `\x1f<postcode>` and selective `\x1e<housenumber>` postings for house numbers appearing on at most 12,288 entries per shard; excluded from typo/prefix tables and Bloom-gated for full backward compatibility) | count, then the gaps between entry numbers as varints |
+| Postings | per word, the entries that carry it in a name, in what their kind is called or in their street, in rank order (plus synthetic `\x1f<postcode>` and selective `\x1e<housenumber>` postings for house numbers appearing on at most 262,144 entries per shard; excluded from typo/prefix tables and Bloom-gated for full backward compatibility) | count, then the gaps between entry numbers as varints |
 | Posting offsets | where each word's list begins | 4 bytes a word |
 | Entry hot rows | per place, street or named object, in rank order: what scoring, reverse and routing read | bit-packed fixed-width rows in blocks of 16, each block followed by its entries' word numbers, see below |
 | Entry hot offsets | where each block of 16 rows begins | 8 bytes a block |
