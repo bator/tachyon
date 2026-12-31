@@ -21,6 +21,7 @@ pub(crate) mod scan;
 pub mod search;
 pub mod serve;
 pub mod stage;
+pub(crate) mod stored;
 pub mod text;
 pub mod txt;
 pub mod world;

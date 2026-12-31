@@ -1201,7 +1201,58 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
     *after_comma_mask = new_mask;
 }
 
+/// How many of a shard's answers are looked at for a house number that is only on one of several streets of a name.
+const STORED_LIMIT: usize = 48;
+
+/// A shard's answer. When it has no house of that number, the numbers of the streets it found are compared with the
+/// query as the map writes them ("Edif 17", "SK49").
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
+    let mut out = search_shard_read(s, shard, p, memo);
+    let Some(first) = out.0.first() else { return out };
+    if !p.q.contains(|c: char| c.is_numeric()) {
+        return out;
+    }
+    let read = parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q));
+    let exact = |h: &Hit| {
+        let e = s.ent(h.ent);
+        if e.kind == 1 && h.num != NONE {
+            return s.num(&e, h.num).is_some_and(|(n, ..)| read.nums.iter().any(|q| eq_norm_num(&n, &q.0)));
+        }
+        h.interp != 0 || e.hnr != NONE
+    };
+    if exact(first) {
+        return out;
+    }
+    let typed = crate::stored::Typed::new(&p.q);
+    let improve = |hits: &mut Vec<Hit>| {
+        let mut any = false;
+        for h in hits.iter_mut().filter(|h| h.interp == 0) {
+            let e = s.ent(h.ent);
+            let Some((num, x, y, len)) = typed.house(s, &e) else { continue };
+            if h.num != NONE && s.num(&e, h.num).is_some_and(|(n, ..)| norm_num(&n).chars().count() >= len) {
+                continue;
+            }
+            // (a house that only begins with the number has 0.8 of the 1.2 already)
+            h.score += if h.num == NONE { 1.2 } else { 0.4 };
+            (h.num, h.x, h.y) = (num, x, y);
+            any = true;
+        }
+        if any {
+            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+        }
+        any
+    };
+    if !improve(&mut out.0) && typed.has_label() && out.0.len() >= p.limit && p.limit < STORED_LIMIT {
+        let mut more = search_shard_read(s, shard, &Query { limit: STORED_LIMIT, ..p.clone() }, memo);
+        if improve(&mut more.0) {
+            more.0.truncate(p.limit);
+            return more;
+        }
+    }
+    out
+}
+
+fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     let out = search_shard_as(s, shard, p, memo, mode);
     use text::PostcodeMode as Mode;
