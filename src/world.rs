@@ -933,18 +933,22 @@ impl World {
         }
         let mut resolved = false;
         // The six largest countries that have all the words may not have them in one entry, and a small one does:
-        // "Teck Antique Furniture Store, South Hill" is in Anguilla.
-        if !any_full && self.shards.len() > 6 {
+        // "Teck Antique Furniture Store, South Hill" is in Anguilla. Or they have them in one entry that is something
+        // else: "Fort Road, St. John's" is in Antigua, not the church St. John's in Fort Smith.
+        if self.shards.len() > 6 && (!any_full || !hits.iter().take(3).any(|h| self.is_named_in(p, h))) {
             let plain = Query { typos: false, ..p.clone() };
             for i in self.guess_ranked(p, GUESS_MORE).into_iter().filter(|i| !asked.contains(i)).collect::<Vec<_>>() {
                 asked.push(i);
                 self.asked[i].fetch_add(1, Relaxed);
                 let (h, f) = search::search_memo(&self.shards[i], i as u16, &plain, Some(&self.memo));
-                if f && !h.is_empty() {
+                let named = h.first().is_some_and(|h| self.is_named_in(p, h));
+                if !h.is_empty() && (named || (f && !any_full)) {
+                    any_full |= f;
                     hits.extend(h);
                     hits = self.merge(p, hits);
-                    any_full = true;
-                    break;
+                    if f && named {
+                        break;
+                    }
                 }
             }
         }
@@ -1777,6 +1781,33 @@ impl World {
             .nums
             .iter()
             .any(|(q, d)| (*d == 0 || *d >= 4) && (epc.as_deref() == Some(q.as_str()) || ename.as_deref() == Some(q.as_str())))
+    }
+
+    /// Whether the hit is what the query names before its first comma: "Fort Road" of "Fort Road, St. John's". A street
+    /// may also be named after the town ("St. John's, Fort Road"). Always true for a query without a comma.
+    fn is_named_in(&self, p: &Query, h: &Hit) -> bool {
+        if !p.q.contains(',') {
+            return true;
+        }
+        let s = &self.shards[h.shard as usize];
+        let e = s.ent(h.ent);
+        let mut name = String::new();
+        for t in [e.name, e.name_en, e.street, e.hnr] {
+            if let Some(t) = s.str(t).filter(|_| t != NONE) {
+                name.push_str(&t);
+                name.push(' ');
+            }
+        }
+        let name = crate::text::words(&name, s.meta.langs);
+        let house = h.is_street_house();
+        // ("Fort Townshend Road" is not "Fort Road")
+        let len = if e.kind == 1 { s.str(e.name).map_or(0, |t| crate::text::words(&t, s.meta.langs).len()) } else { 0 };
+        p.q.split(',').take(if e.kind == 1 { usize::MAX } else { 1 }).any(|part| {
+            let words = crate::text::words(part, s.meta.langs);
+            words.len() >= len
+                && words.iter().any(|w| name.contains(w))
+                && words.iter().all(|w| name.contains(w) || (house && w.bytes().any(|b| b.is_ascii_digit())))
+        })
     }
 
     fn hit_missing_house(&self, p: &Query, h: &Hit) -> bool {

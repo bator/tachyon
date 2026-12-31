@@ -2281,10 +2281,12 @@ fn is_road_word(t: &str) -> bool {
     )
 }
 
-/// Whether `t` is the number of a street of Cotonou ("Rue 12.275"): its district, then the street.
+/// Whether `t` is the number of a street of Cotonou ("Rue 12.275"), Ouagadougou or Bobo-Dioulasso ("Rue 10.73"): its
+/// district, then the street.
 fn is_dotted_street_number(t: &str) -> bool {
-    t.split_once('.')
-        .is_some_and(|(a, b)| (1..=2).contains(&a.len()) && b.len() == 3 && a.bytes().chain(b.bytes()).all(|b| b.is_ascii_digit()))
+    t.split_once('.').is_some_and(|(a, b)| {
+        (1..=2).contains(&a.len()) && (2..=3).contains(&b.len()) && a.bytes().chain(b.bytes()).all(|b| b.is_ascii_digit())
+    })
 }
 
 /// A postcode of Ghana's digital addresses ("GA-216-2036", "E3-0905-0471").
@@ -3247,8 +3249,8 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     attach_block = false;
                     continue;
                 }
-                // ("3.258 Hill Rogue" is a house)
-                if is_dotted_street_number(t) && (idx > 0 || next.is_none()) {
+                // ("3.258 Hill Rogue" is a house, "1.069 402, Yaoundé" is number 402 on the street "1.069")
+                if is_dotted_street_number(t) && (idx > 0 || next.is_none_or(|n| n.bytes().all(|b| b.is_ascii_digit()))) {
                     out.text.push_str(t);
                     out.text.push(' ');
                     seg_has_text = true;
@@ -6020,6 +6022,8 @@ mod tests {
         assert_eq!(africa("B-H-S-52 PTP Refugee Camp Road, Zwedru").1, "bhs52");
         assert_eq!(africa("Rua Direita, A12, Luanda"), is("Rua Direita Luanda", "a12"));
         assert_eq!(africa("181 Rue 12.275, Cotonou"), is("Rue 12.275 Cotonou", "181"));
+        assert_eq!(africa("Rue 10.73 9, Bobo-Dioulasso"), is("Rue 10.73 Bobo-Dioulasso", "9"));
+        assert_eq!(africa("1.069 402, Yaoundé"), is("1.069 Yaoundé", "402"));
         assert_eq!(africa("12 Capybara Street, Accra GD-110-6313"), is("Capybara Street Accra", "12 gd1106313"));
         // roads and quarters named by a code stay in the text
         for q in ["A1 Nairobi", "Road M4, Lusaka", "A1 Road, Gaborone", "Route N1, Dakar", "Area25 Lilongwe", "Covid-19 Centre"] {

@@ -10557,6 +10557,62 @@ fn wave4_hn_postings_prefix_routing_and_audit_guards() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The large countries have all the words in one entry, but it is something else (a church named after the town, in a
+/// town named "Fort"). The small one that has the street is asked too.
+#[test]
+fn a_small_country_with_the_named_street_is_asked() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-small-street", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (c, cc) in ["gb", "ie", "us", "ca", "au", "nz", "za", "in", "ke", "ng", "gh", "ug", "zm", "zw", "bw", "na", "tz", "jm", "ag"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        let place = |n: usize, kind, name: &str, city: &str| Place {
+            osm_type: b'N',
+            osm_id: (100 * c + n) as u64,
+            kind,
+            names: vec![name.into()],
+            city: city.into(),
+            lon: 3.0 * c as f64 + 0.01 * n as f64,
+            lat: 10.0,
+            cc: cc.into(),
+            importance: 0.1,
+            key: match kind {
+                Kind::Place => "place",
+                Kind::Street => "highway",
+                _ => "amenity",
+            }
+            .into(),
+            value: match kind {
+                Kind::Place => "town",
+                Kind::Street => "residential",
+                _ => "place_of_worship",
+            }
+            .into(),
+            ..Default::default()
+        };
+        if cc == "ag" {
+            b.add(&place(1, Kind::Place, "St. John's", "St. John's"));
+            b.add(&place(2, Kind::Street, "Nevis Road", "St. John's"));
+        } else {
+            b.add(&place(1, Kind::Place, "Nevis Road Town", "Nevis Road Town"));
+            for n in 0..20 {
+                b.add(&place(10 + n, Kind::Poi, "St. John's", "Nevis Road Town"));
+            }
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    let hits = w.search(&Query { q: "Nevis Road, St. John's".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["countrycode"].as_str(), Some("AG"), "{v}");
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Many countries have all the words, but in different entries. The small one that has them in one is asked too.
 #[test]
 fn a_small_country_with_every_word_is_asked() {
