@@ -10557,6 +10557,53 @@ fn wave4_hn_postings_prefix_routing_and_audit_guards() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Many countries have all the words, but in different entries. The small one that has them in one is asked too.
+#[test]
+fn a_small_country_with_every_word_is_asked() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-small-country", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (c, cc) in ["gb", "ie", "us", "ca", "au", "nz", "za", "in", "ke", "ng", "gh", "ug", "zm", "zw", "bw", "na", "tz", "jm", "ai"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        let place = |n: usize, kind, name: &str, city: &str| Place {
+            osm_type: b'N',
+            osm_id: (100 * c + n) as u64,
+            kind,
+            names: vec![name.into()],
+            city: city.into(),
+            lon: 3.0 * c as f64 + 0.01 * n as f64,
+            lat: 10.0,
+            cc: cc.into(),
+            importance: 0.1,
+            key: if kind == Kind::Place { "place" } else { "shop" }.into(),
+            value: if kind == Kind::Place { "village" } else { "furniture" }.into(),
+            ..Default::default()
+        };
+        b.add(&place(1, Kind::Place, "South Hill", "South Hill"));
+        if cc == "ai" {
+            b.add(&place(2, Kind::Poi, "Teck Antique Furniture Store", "South Hill"));
+        } else {
+            for n in 0..20 {
+                b.add(&place(10 + 2 * n, Kind::Poi, "Teck Furniture", "South Hill"));
+                b.add(&place(11 + 2 * n, Kind::Poi, "Antique Store", "South Hill"));
+            }
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    for q in ["Teck Antique Furniture Store, South Hill", "South Hill Teck Antique Furniture Store"] {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["countrycode"].as_str(), Some("AI"), "{q}: {v}");
+    }
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Several countries share the one-degree cell under the centre of the map: the one the map is on is asked as well, not
 /// only the first two, or an address of Liechtenstein is found in Switzerland.
 #[test]

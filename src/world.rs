@@ -168,6 +168,9 @@ fn starts_with_house_num(q: &str) -> bool {
 /// How many shards are looked into for misspelled words, and how many of them are asked.
 const MISSPELLED_LOOK: usize = 64;
 const MISSPELLED_ASK: usize = 6;
+/// How many countries that have all the words are asked, one after the other, when none of the first has them in one
+/// entry.
+const GUESS_MORE: usize = 64;
 
 /// How much a shard has under some words: the largest place they name, or else their entries.
 fn place_weight(s: &Shard, lo: u32, hi: u32) -> u64 {
@@ -929,6 +932,22 @@ impl World {
             }
         }
         let mut resolved = false;
+        // The six largest countries that have all the words may not have them in one entry, and a small one does:
+        // "Teck Antique Furniture Store, South Hill" is in Anguilla.
+        if !any_full && self.shards.len() > 6 {
+            let plain = Query { typos: false, ..p.clone() };
+            for i in self.guess_ranked(p, GUESS_MORE).into_iter().filter(|i| !asked.contains(i)).collect::<Vec<_>>() {
+                asked.push(i);
+                self.asked[i].fetch_add(1, Relaxed);
+                let (h, f) = search::search_memo(&self.shards[i], i as u16, &plain, Some(&self.memo));
+                if f && !h.is_empty() {
+                    hits.extend(h);
+                    hits = self.merge(p, hits);
+                    any_full = true;
+                    break;
+                }
+            }
+        }
         if p.typos && !any_full && self.shards.len() > 1 {
             let done;
             (hits, done) = self.ask_misspelled(p, hits, &mut asked, |_| guessed_any);
