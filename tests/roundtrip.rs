@@ -8557,3 +8557,81 @@ fn nl_autocomplete_maastr_and_caribbean_postcodes_work() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn house_numbers_as_the_map_writes_them() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-stored", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // (Narewa Road and Rua 49 are two streets of that name each: the number is on the second)
+    type Street = (&'static str, &'static str, &'static str, f64, f64, &'static [&'static str]);
+    let streets: [Street; 8] = [
+        ("fj", "Narewa Road", "Nadi", 177.39, -17.79, &["7"]),
+        ("fj", "Narewa Road", "Nadi", 177.42, -17.83, &["SK49", "Naisoso R 6"]),
+        ("fj", "Main Street", "Suva", 178.44, -18.14, &["3B", "14"]),
+        ("cu", "Ronda", "La Habana", -82.382, 23.135, &["Edif 17", "8"]),
+        ("mm", "84th Street", "Mandalay", 96.09, 21.97, &["Block 491", "12"]),
+        ("mn", "Engels Street", "Ulaanbaatar", 106.89, 47.91, &["8", "8B bair"]),
+        ("ao", "Rua 49", "Luanda", 13.238, -8.905, &["E12"]),
+        ("ao", "Rua 49", "Luanda", 13.290, -8.950, &["E76"]),
+    ];
+    for cc in ["fj", "cu", "mm", "mn", "ao"] {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for (i, (_, street, city, lon, lat, numbers)) in streets.iter().enumerate().filter(|(_, s)| s.0 == cc) {
+            let place = |osm_id: usize, kind| Place {
+                osm_type: b'W',
+                osm_id: osm_id as u64,
+                kind,
+                city: (*city).into(),
+                lon: *lon,
+                lat: *lat,
+                cc: cc.into(),
+                ..Default::default()
+            };
+            b.add(&Place {
+                names: vec![(*street).into()],
+                importance: 0.1,
+                key: "highway".into(),
+                value: "residential".into(),
+                ..place(100 * (i + 1), Kind::Street)
+            });
+            for (k, hn) in numbers.iter().enumerate() {
+                b.add(&Place {
+                    street: (*street).into(),
+                    housenumber: (*hn).into(),
+                    key: "place".into(),
+                    value: "house".into(),
+                    ..place(100 * (i + 1) + k + 1, Kind::House)
+                });
+            }
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    for (q, want_street, want_hn) in [
+        ("SK49 Narewa Road, Nadi", "Narewa Road", Some("SK49")),
+        ("sk49 narewa road nadi", "Narewa Road", Some("SK49")),
+        ("Naisoso R 6, Narewa Road, Nadi", "Narewa Road", Some("Naisoso R 6")),
+        ("Ronda edif 17, La Habana", "Ronda", Some("Edif 17")),
+        ("Block 491, 84th Street, Mandalay", "84th Street", Some("Block 491")),
+        ("Engels Street 8B bair, Ulaanbaatar", "Engels Street", Some("8B bair")),
+        ("Engels Street 8, Ulaanbaatar", "Engels Street", Some("8")),
+        ("rua 49 e76 luanda", "Rua 49", Some("E76")),
+        ("3B Main Street, Suva", "Main Street", Some("3B")),
+        // the flat of another house is not the house "3B"
+        ("Main Street 12 Apt 3B, Suva", "Main Street", None),
+    ] {
+        for limit in [1, 5] {
+            let hits = w.search(&Query { q: q.into(), limit, typos: true, ..Default::default() });
+            let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+            let p = &v["features"][0]["properties"];
+            assert_eq!(p["street"].as_str().or(p["name"].as_str()), Some(want_street), "{q}: {v}");
+            assert_eq!(p["housenumber"].as_str(), want_hn, "{q}: {v}");
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

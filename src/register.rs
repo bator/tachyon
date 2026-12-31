@@ -1083,9 +1083,11 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
                     district = prev;
                 }
             }
-            // (a row that names no town often still has the town of its postcode)
-            if city.is_empty() {
-                city = first_str(&[&props.postal_city]);
+            // (a row that names no town often still has the town of its postcode. Norway's level is the municipality, "LIER",
+            // where people write and the map has the postal town, "Tranby")
+            let postal_town = first_str(&[&props.postal_city]);
+            if city.is_empty() || (cc.eq_ignore_ascii_case("no") && !postal_town.is_empty()) {
+                city = postal_town;
             }
         }
         // Taiwan's register has the second part of a number and the floor in one field ("49" and "之2號四樓"), or
@@ -1123,6 +1125,9 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
             calm_street = without_capitals(street);
             calm_city = nc_commune(city).map_or_else(|| without_capitals(city), String::from);
             (street, city) = (&calm_street, &calm_city);
+        } else if cc.eq_ignore_ascii_case("no") {
+            calm_city = without_capitals(city).replace(" I ", " i ").replace(" På ", " på ");
+            city = &calm_city;
         }
         if datasets.len() < 4 {
             if let Some(ref srcs) = props.sources {
@@ -1946,6 +1951,20 @@ mod tests {
         assert_eq!(fifth.postcode, "10118");
         assert_eq!(fifth.numbers[0].0, "350");
         assert!(us_nd.iter().any(|s| s.names[0] == "5th \"Midtown\" Avenue" && s.numbers[0].0 == "352"));
+
+        // Norway: the postal town, not the municipality
+        let no_path = dir.join("no.geojsonseq");
+        std::fs::write(
+            &no_path,
+            concat!(
+                "{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[10.2611,59.8128]},\"properties\":{\"country\":\"NO\",",
+                "\"street\":\"Dølasletta\",\"number\":\"1\",\"postcode\":\"3408\",\"postal_city\":\"TRANBY\",\"address_levels\":[{\"value\":\"LIER\"}]}}\n"
+            ),
+        )
+        .unwrap();
+        let mut no_streets = Vec::new();
+        read(&no_path, "no", |s| no_streets.push(s)).unwrap();
+        assert_eq!((no_streets[0].city.as_str(), no_streets[0].postcode.as_str()), ("Tranby", "3408"));
 
         // 6. Streaming `read_into` merges multiple register files for the same country & street without overwriting
         let p1 = dir.join("de_part1.csv");
