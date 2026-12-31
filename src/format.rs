@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 pub const MAGIC: &[u8; 8] = b"TACHYON\x04";
 /// The format before: every entry one varint record (`EntData`). Still read.
@@ -42,9 +44,9 @@ pub const CELL: i32 = 1000;
 /// Wraps a longitudinal `0.01°` grid column index `cx` across the `±180°` antimeridian (`[-18000, 18000)`).
 #[inline]
 pub fn wrap_grid_x(cx: i32) -> i32 {
-    const MIN_X: i32 = -18_000;
-    const PERIOD: i32 = 36_000;
-    (cx - MIN_X).rem_euclid(PERIOD) + MIN_X
+    const MIN_X: i64 = -18_000;
+    const PERIOD: i64 = 36_000;
+    ((cx as i64 - MIN_X).rem_euclid(PERIOD) + MIN_X) as i32
 }
 /// How many of its most important entries a very common beginning of a word keeps ready.
 pub const PFX_TOP: usize = 64;
@@ -1104,6 +1106,205 @@ impl Num<'_> {
     }
 }
 
+/// Granularity of the per-shard `madvise(MADV_WILLNEED)` recent-page bitmap (64 KiB = 16 × 4 KiB pages,
+/// also aligned on 16 KiB and 64 KiB page kernels).
+const PREFETCH_SHIFT: usize = 16;
+/// Maximum contiguous 64 KiB chunks coalesced into a single `madvise` call (128 KiB).
+#[cfg(any(unix, test))]
+const PREFETCH_MAX_CHUNKS: usize = 2;
+/// Epoch shift in seconds (`1 << 3 = 8s`) between checks for major-fault-driven bitmap resets so pages
+/// evicted under memory pressure are re-advised while warm RAM-resident workloads incur zero syscalls.
+const PREFETCH_EPOCH_SHIFT: u64 = 3;
+/// Shards smaller than this stay resident trivially; skip allocating a prefetch bitmap or issuing `madvise`.
+#[cfg(unix)]
+const PREFETCH_MIN_FILE: usize = 1 << 20;
+
+/// Process major page fault counter from `/proc/self/stat` (Linux only; returns `None` elsewhere).
+fn process_majflt() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        stat.rsplit_once(')')?.1.split_whitespace().nth(9)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Lock-free per-shard 64 KiB recent-page bitmap tracking which mmap regions were recently advised with
+/// `MADV_WILLNEED`. Warm lookups perform only a shared read-only `Relaxed` atomic load (zero cache-line
+/// bouncing and zero syscalls across worker threads). On Linux, epoch resets are gated on observed process
+/// major page faults so 100% RAM-resident workloads avoid periodic `madvise` bursts indefinitely.
+struct PrefetchMap {
+    bits: Box<[AtomicU64]>,
+    epoch: AtomicU64,
+    last_majflt: AtomicU64,
+    opened: Instant,
+}
+
+impl PrefetchMap {
+    fn new(file_len: usize) -> Self {
+        #[cfg(unix)]
+        let bits = if file_len >= PREFETCH_MIN_FILE { Self::alloc_bits(file_len) } else { Box::default() };
+        #[cfg(not(unix))]
+        let bits = {
+            let _ = file_len;
+            Box::default()
+        };
+        let majflt = if bits.is_empty() { 0 } else { process_majflt().unwrap_or(0) };
+        Self { bits, epoch: AtomicU64::new(0), last_majflt: AtomicU64::new(majflt), opened: Instant::now() }
+    }
+
+    #[cfg(any(unix, test))]
+    fn alloc_bits(file_len: usize) -> Box<[AtomicU64]> {
+        let chunks = file_len.div_ceil(1usize << PREFETCH_SHIFT);
+        let words = chunks.div_ceil(64);
+        (0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice()
+    }
+
+    #[inline]
+    fn is_disabled(&self) -> bool {
+        self.bits.is_empty()
+    }
+
+    #[inline]
+    fn maybe_reset_at_with_faults(&self, now_epoch: u64, cur_majflt: impl FnOnce() -> Option<u64>) {
+        if self.bits.is_empty() {
+            return;
+        }
+        let prev = self.epoch.load(Ordering::Relaxed);
+        if now_epoch > prev && self.epoch.compare_exchange(prev, now_epoch, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            if let Some(cur) = cur_majflt() {
+                let prev_flt = self.last_majflt.fetch_max(cur, Ordering::Relaxed);
+                if cur <= prev_flt {
+                    return;
+                }
+            }
+            for slot in &self.bits {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_reset(&self) {
+        if self.bits.is_empty() {
+            return;
+        }
+        let now_epoch = self.opened.elapsed().as_secs() >> PREFETCH_EPOCH_SHIFT;
+        if now_epoch > self.epoch.load(Ordering::Relaxed) {
+            self.maybe_reset_at_with_faults(now_epoch, process_majflt);
+        }
+    }
+
+    /// Syncs epoch and major-fault baseline after `Shard::warm` finishes so freshly warmed bits are not
+    /// immediately wiped on the first query when startup warming spans an epoch boundary.
+    fn sync_epoch(&self) {
+        if self.bits.is_empty() {
+            return;
+        }
+        let now_epoch = self.opened.elapsed().as_secs() >> PREFETCH_EPOCH_SHIFT;
+        self.epoch.fetch_max(now_epoch, Ordering::Relaxed);
+        if let Some(cur) = process_majflt() {
+            self.last_majflt.fetch_max(cur, Ordering::Relaxed);
+        }
+    }
+
+    /// Marks only 64 KiB chunks completely covered by `[off, off + len)` so partial boundary chunks shared
+    /// with cold sections are still eligible for `MADV_WILLNEED`.
+    fn mark_range(&self, file_len: usize, off: usize, len: usize) {
+        if self.bits.is_empty() || len == 0 || off >= file_len {
+            return;
+        }
+        let end = off.saturating_add(len).min(file_len);
+        if end <= off {
+            return;
+        }
+        let chunk_bytes = 1usize << PREFETCH_SHIFT;
+        let c0 = off.div_ceil(chunk_bytes);
+        let c1_excl = if end == file_len { file_len.div_ceil(chunk_bytes) } else { end >> PREFETCH_SHIFT };
+        for c in c0..c1_excl {
+            if let Some(slot) = self.bits.get(c >> 6) {
+                slot.fetch_or(1u64 << (c & 63), Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[cfg(any(unix, test))]
+    #[inline]
+    fn flush_run(file_len: usize, rs: usize, run_end: usize, budget: &mut usize, advise: &mut impl FnMut(usize, usize)) {
+        if *budget == 0 || rs >= run_end {
+            return;
+        }
+        let chunk_bytes = 1usize << PREFETCH_SHIFT;
+        let Some(byte_start) = rs.checked_mul(chunk_bytes) else { return };
+        if byte_start >= file_len {
+            return;
+        }
+        let byte_end = run_end.checked_mul(chunk_bytes).map_or(file_len, |e| e.min(file_len));
+        let byte_len = byte_end.saturating_sub(byte_start);
+        if byte_len > 0 {
+            *budget -= 1;
+            advise(byte_start, byte_len);
+        }
+    }
+
+    /// Claims up to `PREFETCH_MAX_CHUNKS` newly-cold 64 KiB chunks covering `[off, off + len)` clamped to
+    /// `file_len`, invoking `advise(byte_start, byte_len)` for each contiguous claimed run while `*budget > 0`.
+    #[cfg(any(unix, test))]
+    fn advise_range_with(&self, file_len: usize, off: usize, len: usize, budget: &mut usize, mut advise: impl FnMut(usize, usize)) {
+        if self.bits.is_empty() || *budget == 0 || len == 0 || off >= file_len {
+            return;
+        }
+        let end = off.saturating_add(len).min(file_len);
+        if end <= off {
+            return;
+        }
+        let c0 = off >> PREFETCH_SHIFT;
+        let c1 = ((end - 1) >> PREFETCH_SHIFT).min(c0.saturating_add(PREFETCH_MAX_CHUNKS - 1));
+        let mut run_start: Option<usize> = None;
+        let mut run_end: usize = 0;
+
+        for c in c0..=c1 {
+            let w = c >> 6;
+            let bit = 1u64 << (c & 63);
+            let Some(slot) = self.bits.get(w) else { break };
+            if (slot.load(Ordering::Relaxed) & bit) != 0 {
+                if let Some(rs) = run_start.take() {
+                    Self::flush_run(file_len, rs, run_end, budget, &mut advise);
+                    if *budget == 0 {
+                        return;
+                    }
+                }
+                continue;
+            }
+            if run_start.is_none() && *budget == 0 {
+                return;
+            }
+            if (slot.fetch_or(bit, Ordering::Relaxed) & bit) != 0 {
+                if let Some(rs) = run_start.take() {
+                    Self::flush_run(file_len, rs, run_end, budget, &mut advise);
+                    if *budget == 0 {
+                        return;
+                    }
+                }
+                continue;
+            }
+            match run_start {
+                Some(_) => run_end = c + 1,
+                None => {
+                    run_start = Some(c);
+                    run_end = c + 1;
+                }
+            }
+        }
+        if let Some(rs) = run_start {
+            Self::flush_run(file_len, rs, run_end, budget, &mut advise);
+        }
+    }
+}
+
 pub struct Shard {
     map: Mmap,
     sec: [(usize, usize); N_SEC],
@@ -1118,6 +1319,8 @@ pub struct Shard {
     pub ident: (std::path::PathBuf, u64, u64, i64, i64),
     /// `category::tier` per class, filled on first use
     class_tiers: std::sync::OnceLock<Vec<i8>>,
+    /// Per-shard 64 KiB recent-page bitmap for batched `madvise(MADV_WILLNEED)` page-cache prefetching
+    prefetch: PrefetchMap,
 }
 
 /// The sections every question touches: the dictionary and its masks, pairs and lengths, where postings and
@@ -1305,7 +1508,8 @@ impl Shard {
             ));
         }
         let hot = if v4 { Layout::of(&meta.hot, meta.rev).map_err(|e| format!("{}: {e}", path.display()))? } else { Layout::default() };
-        let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident, class_tiers: std::sync::OnceLock::new() };
+        let prefetch = PrefetchMap::new(map.len());
+        let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident, class_tiers: std::sync::OnceLock::new(), prefetch };
         shard.validate_tables(path)?;
         Ok(shard)
     }
@@ -1426,6 +1630,8 @@ impl Shard {
         let mut ranges: Vec<(usize, usize)> = secs.iter().map(|&s| self.sec[s as usize]).filter(|r| r.1 > 0).collect();
         ranges.sort_unstable();
         let mut done = 0;
+        let mut span: Option<(usize, usize)> = None;
+        let file_len = self.map.len();
         const PIECE: usize = 4 << 20;
         for (off, len) in ranges {
             // (from the start of the page that holds the section's first byte)
@@ -1433,6 +1639,10 @@ impl Shard {
             let mut at = start;
             while at < end {
                 if *budget == 0 {
+                    if let Some((s0, s1)) = span {
+                        self.prefetch.mark_range(file_len, s0, s1.saturating_sub(s0));
+                    }
+                    self.prefetch.sync_epoch();
                     return done;
                 }
                 let n = (end - at).min(PIECE).min(*budget);
@@ -1450,12 +1660,211 @@ impl Shard {
                     }
                     std::hint::black_box(sum);
                 }
+                let piece_end = at.saturating_add(n);
+                match span {
+                    Some((s0, s1)) if at <= s1 => span = Some((s0, s1.max(piece_end))),
+                    Some((s0, s1)) => {
+                        self.prefetch.mark_range(file_len, s0, s1.saturating_sub(s0));
+                        span = Some((at, piece_end));
+                    }
+                    None => span = Some((at, piece_end)),
+                }
                 at += n;
                 done += n;
                 *budget -= n;
             }
         }
+        if let Some((s0, s1)) = span {
+            self.prefetch.mark_range(file_len, s0, s1.saturating_sub(s0));
+        }
+        self.prefetch.sync_epoch();
         done
+    }
+    /// Advances the per-shard recent-page prefetch epoch (every 8 seconds) so pages evicted under memory
+    /// pressure are re-advised while warm queries execute zero syscalls.
+    #[inline]
+    pub fn begin_prefetch(&self) {
+        self.prefetch.maybe_reset();
+    }
+    /// Advises the OS page cache (`MADV_WILLNEED`) for up to 128 KiB of newly-cold 64 KiB chunks covering
+    /// `[off, off + len)`, decrementing `*budget` once per issued syscall.
+    #[inline]
+    pub fn prefetch_range(&self, off: usize, len: usize, budget: &mut usize) {
+        #[cfg(unix)]
+        self.prefetch.advise_range_with(self.map.len(), off, len, budget, |start, n| {
+            let _ = self.map.advise_range(memmap2::Advice::WillNeed, start, n);
+        });
+        #[cfg(not(unix))]
+        {
+            let _ = (off, len, budget);
+        }
+    }
+    /// Batches `MADV_WILLNEED` for the posting lists of `ids` and contiguous prefix word range `[lo, hi)`.
+    pub fn prefetch_postings(&self, ids: &[(u32, f32)], range: (u32, u32), budget: &mut usize) {
+        if self.prefetch.is_disabled() || *budget == 0 {
+            return;
+        }
+        let (sec_off, sec_len) = self.sec[Sec::PostData as usize];
+        if sec_len == 0 {
+            return;
+        }
+        let post_off = self.post_off();
+        for &(id, _) in ids.iter().take(16) {
+            let i = id as usize;
+            if let (Some(&a), Some(&b)) = (post_off.get(i), i.checked_add(1).and_then(|j| post_off.get(j))) {
+                let (a, b) = (a as usize, b as usize);
+                if b > a && a < sec_len {
+                    self.prefetch_range(sec_off.saturating_add(a), (b - a).min(sec_len - a), budget);
+                    if *budget == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        if range.1 > range.0 {
+            if let (Some(&a), Some(&b)) = (post_off.get(range.0 as usize), post_off.get(range.1 as usize)) {
+                let (a, b) = (a as usize, b as usize);
+                if b > a && a < sec_len {
+                    self.prefetch_range(sec_off.saturating_add(a), (b - a).min(sec_len - a), budget);
+                }
+            }
+        }
+    }
+    /// Batches `MADV_WILLNEED` for the admin-member posting lists of `places`.
+    pub fn prefetch_adm_members(&self, places: &[u32], budget: &mut usize) {
+        if self.prefetch.is_disabled() || *budget == 0 || places.is_empty() {
+            return;
+        }
+        let (sec_off, sec_len) = self.sec[Sec::AdmMem as usize];
+        if sec_len == 0 {
+            return;
+        }
+        let adm_off: &[u32] = cast(self.s(Sec::AdmMemOff));
+        for &adm in places.iter().take(16) {
+            let i = adm as usize;
+            if let (Some(&a), Some(&b)) = (adm_off.get(i), i.checked_add(1).and_then(|j| adm_off.get(j))) {
+                let (a, b) = (a as usize, b as usize);
+                if b > a && a < sec_len {
+                    self.prefetch_range(sec_off.saturating_add(a), (b - a).min(sec_len - a), budget);
+                    if *budget == 0 {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    /// Batches `MADV_WILLNEED` for up to 128 distinct hot/entry blocks referenced by `cands` before scoring,
+    /// turning serialized random page faults into parallel NVMe/SSD read-ahead.
+    pub fn prefetch_ent_blocks(&self, cands: &[u32], budget: &mut usize) {
+        if self.prefetch.is_disabled() || *budget == 0 || cands.is_empty() {
+            return;
+        }
+        let (sec_off, sec_len, offs, blk_size): (usize, usize, &[u64], usize) = if self.v4 {
+            let (o, l) = self.sec[Sec::EntHot as usize];
+            (o, l, cast(self.s(Sec::EntHotOff)), HOT_BLOCK)
+        } else {
+            let (o, l) = self.sec[Sec::EntData as usize];
+            (o, l, cast(self.s(Sec::EntBlocks)), ENT_BLOCK)
+        };
+        if sec_len == 0 || offs.is_empty() {
+            return;
+        }
+        let mut last_blk = usize::MAX;
+        let mut seen_blks = 0usize;
+        for &id in cands.iter().take(512) {
+            if id >= self.n_ents {
+                continue;
+            }
+            let blk = id as usize / blk_size;
+            if blk == last_blk {
+                continue;
+            }
+            last_blk = blk;
+            seen_blks += 1;
+            if seen_blks > 128 {
+                break;
+            }
+            let Some(&a64) = offs.get(blk) else { continue };
+            let Ok(a) = usize::try_from(a64) else { continue };
+            if a >= sec_len {
+                continue;
+            }
+            let b = blk.checked_add(1).and_then(|j| offs.get(j)).and_then(|&v| usize::try_from(v).ok()).unwrap_or(sec_len).min(sec_len);
+            let len = b.saturating_sub(a).max(1);
+            self.prefetch_range(sec_off.saturating_add(a), len, budget);
+            if *budget == 0 {
+                break;
+            }
+        }
+    }
+    /// Batches `MADV_WILLNEED` for `GridData` buckets on perimeter ring `r` around grid cell `(cx, cy)` before
+    /// walking reverse-geocoding candidates on that ring.
+    pub fn prefetch_grid_ring(&self, cx: i32, cy: i32, r: i32, rings_x: i32, rings_y: i32, budget: &mut usize) {
+        if self.prefetch.is_disabled() || *budget == 0 || !(0..=48).contains(&r) || rings_x < 0 || rings_y < 0 {
+            return;
+        }
+        let (sec_off, sec_len) = self.sec[Sec::GridData as usize];
+        if sec_len == 0 {
+            return;
+        }
+        let keys: &[u32] = cast(self.s(Sec::GridKeys));
+        let off: &[u32] = cast(self.s(Sec::GridOff));
+        if keys.is_empty() {
+            return;
+        }
+        let (ox, oy) = (self.meta.origin[0].div_euclid(CELL), self.meta.origin[1].div_euclid(CELL));
+        let mut visited = 0usize;
+        const MAX_VISITED: usize = 256;
+        let mut advise_bucket = |i: usize, budget: &mut usize| -> bool {
+            visited += 1;
+            if visited > MAX_VISITED {
+                return false;
+            }
+            if let (Some(&a), Some(&b)) = (off.get(i), i.checked_add(1).and_then(|j| off.get(j))) {
+                let (a, b) = (a as usize, b as usize);
+                if b > a && a < sec_len {
+                    self.prefetch_range(sec_off.saturating_add(a), (b - a).min(sec_len - a), budget);
+                }
+            }
+            *budget > 0
+        };
+        let max_dx = r.min(rings_x);
+        for dx in -max_dx..=max_dx {
+            let wx = wrap_grid_x(cx.saturating_add(dx)).saturating_sub(ox);
+            if !(0..65536).contains(&wx) {
+                continue;
+            }
+            if dx.abs() == r {
+                let ry = r.min(rings_y);
+                let y0 = cy.saturating_sub(ry).saturating_sub(oy).max(0);
+                let y1 = cy.saturating_add(ry).saturating_sub(oy).min(65535);
+                if y0 > y1 {
+                    continue;
+                }
+                let lo_key = (wx as u32) << 16 | y0 as u32;
+                let hi_key = (wx as u32) << 16 | y1 as u32;
+                let mut i = keys.partition_point(|&k| k < lo_key);
+                while i < keys.len() && keys[i] <= hi_key {
+                    if !advise_bucket(i, budget) {
+                        return;
+                    }
+                    i += 1;
+                }
+            } else if r <= rings_y {
+                for dy in [-r, r] {
+                    let wy = cy.saturating_add(dy).saturating_sub(oy);
+                    if !(0..65536).contains(&wy) {
+                        continue;
+                    }
+                    let key = (wx as u32) << 16 | wy as u32;
+                    if let Ok(i) = keys.binary_search(&key) {
+                        if !advise_bucket(i, budget) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
     #[inline]
     fn s(&self, s: Sec) -> &[u8] {
@@ -2769,5 +3178,93 @@ mod tests {
             let want_hi = refs.iter().rposition(|w| w.starts_with(pfx)).map(|i| (i + 1) as u32).unwrap_or(want_lo);
             assert_eq!(fc.prefix_range(pfx), (want_lo, want_hi), "prefix_range({pfx:?})");
         }
+    }
+
+    #[test]
+    fn prefetch_map_bounds_budget_dedup_and_epoch() {
+        // Tiny shards (< 1 MiB) allocate no bitmap and spend zero budget.
+        let tiny = PrefetchMap::new(512 * 1024);
+        assert!(tiny.is_disabled());
+        let mut tiny_budget = 8;
+        let mut calls = Vec::new();
+        tiny.advise_range_with(512 * 1024, 0, 4096, &mut tiny_budget, |s, n| calls.push((s, n)));
+        assert_eq!(tiny_budget, 8);
+        assert!(calls.is_empty());
+
+        // Synthetic 300 KiB file (= 5 chunks: 4×64 KiB + 44 KiB tail)
+        let file_len = 300 * 1024;
+        let pm = PrefetchMap {
+            bits: PrefetchMap::alloc_bits(file_len),
+            epoch: AtomicU64::new(0),
+            last_majflt: AtomicU64::new(10),
+            opened: Instant::now(),
+        };
+        assert!(!pm.is_disabled());
+
+        // Coalesces 2 contiguous cold chunks (up to 128 KiB) into 1 call, 64 KiB aligned.
+        let mut budget = 4;
+        calls.clear();
+        pm.advise_range_with(file_len, 4096, 200 * 1024, &mut budget, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(0, 128 * 1024)]);
+        assert_eq!(budget, 3);
+
+        // Second identical range hits warm fast path: zero calls, zero budget spent.
+        calls.clear();
+        pm.advise_range_with(file_len, 4096, 120 * 1024, &mut budget, |s, n| calls.push((s, n)));
+        assert!(calls.is_empty());
+        assert_eq!(budget, 3);
+
+        // Out-of-bounds / zero-length / overflow clamping never exceeds `file_len`.
+        calls.clear();
+        pm.advise_range_with(file_len, file_len, 4096, &mut budget, |s, n| calls.push((s, n)));
+        pm.advise_range_with(file_len, 0, 0, &mut budget, |s, n| calls.push((s, n)));
+        pm.advise_range_with(file_len, 256 * 1024, usize::MAX, &mut budget, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(256 * 1024, 44 * 1024)]);
+        assert_eq!(budget, 2);
+
+        // Budget == 0 does NOT mark cold chunks (chunk 2 and chunk 3 remain unadvised).
+        let mut zero_budget = 0;
+        calls.clear();
+        pm.advise_range_with(file_len, 128 * 1024, 128 * 1024, &mut zero_budget, |s, n| calls.push((s, n)));
+        assert!(calls.is_empty());
+        // Now advise chunk 2..3 with real budget -> still cold!
+        pm.advise_range_with(file_len, 128 * 1024, 128 * 1024, &mut budget, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(128 * 1024, 128 * 1024)]);
+        assert_eq!(budget, 1);
+
+        // Warm epoch rollover with unchanged majflt preserves bits (zero syscalls on RAM-resident servers).
+        pm.maybe_reset_at_with_faults(1, || Some(10));
+        calls.clear();
+        pm.advise_range_with(file_len, 0, 64 * 1024, &mut budget, |s, n| calls.push((s, n)));
+        assert!(calls.is_empty());
+        assert_eq!(budget, 1);
+
+        // Epoch rollover with new major faults clears bitmap so evicted chunks are re-advised.
+        pm.maybe_reset_at_with_faults(2, || Some(11));
+        calls.clear();
+        pm.advise_range_with(file_len, 0, 64 * 1024, &mut budget, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(0, 64 * 1024)]);
+        assert_eq!(budget, 0);
+
+        // `mark_range` only marks completely covered 64 KiB chunks (leaves partial boundary chunks cold).
+        pm.maybe_reset_at_with_faults(3, || None);
+        pm.mark_range(file_len, 4096, 130 * 1024); // covers 4 KiB..134 KiB -> only chunk 1 (64..128 KiB) is fully covered!
+        let mut b2 = 4;
+        calls.clear();
+        pm.advise_range_with(file_len, 0, 128 * 1024, &mut b2, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(0, 64 * 1024)]);
+        assert_eq!(b2, 3);
+
+        // `flush_run` clamps `run_end * 64 KiB` overflow cleanly to `file_len` instead of wrapping to 0.
+        let mut b3 = 2;
+        calls.clear();
+        let last_chunk = usize::MAX >> PREFETCH_SHIFT;
+        PrefetchMap::flush_run(usize::MAX, last_chunk, last_chunk + 1, &mut b3, &mut |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(last_chunk << PREFETCH_SHIFT, usize::MAX - (last_chunk << PREFETCH_SHIFT))]);
+        assert_eq!(b3, 1);
+
+        // `wrap_grid_x` handles extreme i32 bounds without overflow.
+        assert!((-18_000..18_000).contains(&wrap_grid_x(i32::MAX)));
+        assert!((-18_000..18_000).contains(&wrap_grid_x(i32::MIN)));
     }
 }

@@ -1478,7 +1478,12 @@ impl World {
                 let hot = s.hot_view();
                 let grid = s.grid_view();
                 let geom = s.geom_view();
+                s.begin_prefetch();
+                let mut pf_budget = 16usize;
                 for r in 0..=rings {
+                    if r <= 4 && pf_budget > 0 {
+                        s.prefetch_grid_ring(cx, cy, r, rings_x, rings_y, &mut pf_budget);
+                    }
                     for dx in -r..=r {
                         if dx.abs() > rings_x {
                             continue;

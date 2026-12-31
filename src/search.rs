@@ -2096,6 +2096,8 @@ fn run(
 
     // ---- the entries to check: every entry of a word that is not too common; else the most important ones of
     // the rarest word and those around the centre of the map
+    s.begin_prefetch();
+    let mut pf_budget = 24usize;
     let (post_off, post_data) = s.post_slices();
     let (adm_off, adm_data) = s.adm_mem_slices();
     // Every answer names or lies in every word of the query (all but one, from three words on). So it is enough
@@ -2126,6 +2128,23 @@ fn run(
         pivots = pivots.max(2);
     }
     if cost(order[0]) <= CAP_BYTES {
+        for &i in order.iter().take(pivots) {
+            if cost(i) > CAP_BYTES || pf_budget == 0 {
+                continue;
+            }
+            s.prefetch_postings(&exp[i].ids, exp[i].range, &mut pf_budget);
+            if nt > 1 && !exp[i].places.is_empty() {
+                s.prefetch_adm_members(&exp[i].places, &mut pf_budget);
+                if exp[i].place_bytes > SMALL_PLACE {
+                    for k in (0..nt).filter(|&k| k != i && exp[k].bytes <= WALK_BYTES) {
+                        s.prefetch_postings(&exp[k].ids, exp[k].range, &mut pf_budget);
+                        if pf_budget == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut skipped_pivot = false;
         for &i in order.iter().take(pivots) {
             if cost(i) > CAP_BYTES {
@@ -2242,6 +2261,16 @@ fn run(
                 a = st;
             }
         }
+        s.prefetch_postings(&exp[a].ids, exp[a].range, &mut pf_budget);
+        if exp[b].bytes <= COMMON_WALK {
+            s.prefetch_postings(&exp[b].ids, exp[b].range, &mut pf_budget);
+        }
+        if exp[b].place_bytes <= 2 * COMMON_WALK {
+            s.prefetch_adm_members(&exp[b].places, &mut pf_budget);
+        }
+        if exp[a].place_bytes <= 2 * COMMON_WALK {
+            s.prefetch_adm_members(&exp[a].places, &mut pf_budget);
+        }
         for (u, v, both) in [(a, b, true), (b, a, false)] {
             if !both && (exp[v].places.is_empty() || exp[v].place_bytes > 2 * COMMON_WALK) {
                 continue;
@@ -2331,6 +2360,7 @@ fn run(
         // postings are all high-importance stations/churches/POIs sitting on that street, scan deeper to
         // collect actual streets (with house numbers when numbers were queried).
         let i = 0;
+        s.prefetch_postings(&exp[i].ids, exp[i].range, &mut pf_budget);
         let per_word = if has_filter { 2000 } else { 40 };
         let cands_cap = if has_filter { MAX_CANDIDATES } else { 4000 };
         let want_num = !has_filter && !nums.is_empty();
@@ -2438,6 +2468,11 @@ fn run(
         });
         let pc_hot = (skipped_street_mask != 0).then(|| s.hot_view()).flatten();
         let mut pc_toks = [0u32; 96];
+        for &(_, pc_id) in &pc_word[..n_pc_word] {
+            if s.post_bytes(pc_id, pc_id + 1) <= CAP_BYTES {
+                s.prefetch_postings(&[(pc_id, 1.0)], (0, 0), &mut pf_budget);
+            }
+        }
         for &(_, pc_id) in &pc_word[..n_pc_word] {
             if s.post_bytes(pc_id, pc_id + 1) > CAP_BYTES {
                 continue;
@@ -2678,6 +2713,8 @@ fn run(
         (lon, lat, kx, kind_scale)
     });
     let ncands = cands.len();
+    let mut ent_pf_budget = 32usize;
+    s.prefetch_ent_blocks(cands, &mut ent_pf_budget);
     for (ci, &id) in cands.iter().enumerate() {
         if ci + 4 < ncands {
             let near_id = cands[ci + 4];
