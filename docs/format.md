@@ -30,7 +30,9 @@ takes milliseconds, and the operating system keeps in memory only the pages sear
 
 All numbers are little-endian. Every section starts on an 8-byte boundary. Sections are found through the
 directory and may come in any order: a format 4 shard writes `Meta` last, because the hot rows' offset widths
-are known only once the rows are built. `Shard::open` validates section bounds, metadata lengths, and every offset table before a shard is accepted for serving.
+are known only once the rows are built. `Shard::open` validates section bounds, alignments, and metadata lengths
+in O(1) without paging in offset tables (keeping 220-shard cold start around 0.1 s); every runtime accessor
+bounds-checks offsets on read, and `Shard::verify_tables` performs a full offline linear offset scrub.
 
 Shards of the format before (`TACHYON\x03`, entries as one varint record each) are still read, and
 `tachyon build --format 3` still writes them for servers older than format 4.
@@ -69,7 +71,7 @@ affected.
 | Word masks | per word, which letters it has, one bit each; revision 2 folds the 64 bits onto 32 (`m \| m >> 32`), so a bit stands for one or two letters and the typo filter can only let more words through, never fewer | 4 bytes a word (revision 1: 8), padded to a whole 8 bytes |
 | Word pairs | per word, which pairs of neighbouring letters it has, hashed onto 64 bits | 8 bytes a word |
 | Word lengths | per word, its length in characters | 1 byte a word |
-| Postings | per word, the entries that carry it in a name, in what their kind is called or in their street, in rank order | count, then the gaps between entry numbers as varints |
+| Postings | per word, the entries that carry it in a name, in what their kind is called or in their street, in rank order (plus synthetic `\x1f<postcode>` and selective `\x1e<housenumber>` postings for house numbers appearing on at most 12,288 entries per shard; excluded from typo/prefix tables and Bloom-gated for full backward compatibility) | count, then the gaps between entry numbers as varints |
 | Posting offsets | where each word's list begins | 4 bytes a word |
 | Entry hot rows | per place, street or named object, in rank order: what scoring, reverse and routing read | bit-packed fixed-width rows in blocks of 16, each block followed by its entries' word numbers, see below |
 | Entry hot offsets | where each block of 16 rows begins | 8 bytes a block |
@@ -127,9 +129,10 @@ In revision 1 every field is whole bytes and `hot` gives bytes: each count 1 byt
 `word` the bytes `hot` gives (1 to 4), and the two offsets 2 bytes each (`hot.counts`, `hot.word_at` and
 `hot.cold_at` are absent). Read as bits, that is the same row, so one reader serves both revisions.
 
-The block tables are checked when a shard is opened; a row's two offsets are checked when it is read. A row
-of a damaged file that points outside its section reads as an entry without words, and its cold record as
-zeros. A cold record whose house numbers lie outside `House numbers` reads as a street without numbers.
+Section lengths and alignments are checked when a shard is opened (`Shard::verify_tables` scrubs every block
+offset offline); every block offset and row offset is bounds-checked when read. A row of a damaged file that
+points outside its section reads as an entry without words, and its cold record as zeros. A cold record whose
+house numbers lie outside `House numbers` reads as a street without numbers.
 
 Its **cold record** is read only for the hits of an answer, and for candidates of a query with a house number
 or postcode:
@@ -190,9 +193,9 @@ zigzag deltas, the first from the street's own point. A street is found by a bin
 block that begins at or before it and a walk through at most 15 pairs of the head. Index and heads together
 take under a third of the bytes that one 8-byte offset a street did (format 3 still has those, and no heads).
 
-The block entries are checked when a shard is opened: every offset lies in the section, and entry numbers
-and offsets ascend. A head is checked when it is read: one that reaches past the section, or names no such
-street, reads as a street without lines.
+Section alignment and bounds are checked when a shard is opened (`Shard::verify_tables` verifies that every
+block offset lies in the section and ascends); every block offset and head is checked when read, so a damaged
+entry reads as a street without lines.
 
 ## Why not a search engine library
 

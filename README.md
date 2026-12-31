@@ -4,15 +4,30 @@
 
 A world geocoder in a single Rust binary. No JVM, no OpenSearch, no database beside it. Drop-in [Photon](https://github.com/komoot/photon) API.
 
-Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet is **9.6x smaller on disk than Photon** (220 prebuilt shards on GHCR), sustains **3,625 req/s on 8 GB RAM**, and still holds **757 req/s inside a hard 2 GB RAM cap** with zero OOM kills.
+Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet is **9.1x smaller on disk than Photon** (220 prebuilt shards on GHCR, **10.02 GiB**), cold-starts in **0.09 seconds** (`2.9 MiB` idle heap), reaches **2,762 req/s on 4 pinned cores** (**17.9x faster than Photon 1.3.0** on the same 4 cores and same OSM planet), sustains **3,625 req/s on 8 GB RAM** (8 cores), and still runs the whole planet inside a **hard 512 MB RAM cap** (`74.4 req/s` peak, zero OOM kills).
 
-General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **9.6x**, lifts planet throughput by **more than 70x**, and beats Photon's accuracy in every country I tested.
+General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **9.1x**, lifts planet throughput by **18x to 70x+**, and beats Photon's accuracy across worldwide and sealed country benchmarks.
 
 ---
 
 ## Planet performance & low-RAM footprint
 
-Measured open-loop on one machine (CPUs 0-7, 256 connections, answer cache off) against Photon 1.3.0 on the exact same planet export. Full methodology, hardware specs and raw tables live in [docs/benchmark.md](docs/benchmark.md).
+Measured on one machine (`Intel Core i9-13900K`, 4 pinned cores `0-3`, `--answer-cache-mb 0`, `--no-warm`) against Photon 1.3.0 (`-Xmx8g`) on the **exact same 220-country OSM planet export** and **exact same 12,000 stratified forward + 6,000 reverse worldwide queries** (plus 8-core open-loop load curves below). Full methodology, hardware specs and raw tables live in [docs/benchmark.md](docs/benchmark.md).
+
+| Worldwide Planet (`v0.2.22`, 4 pinned cores) | Tachyon `v0.2.22` | Photon 1.3.0 | Advantage |
+| --- | ---: | ---: | --- |
+| **Disk (220-country planet)** | **10.02 GiB** | 92 GiB (`98.3 GB`) | **9.1x smaller** |
+| **Cold start ready** (evicted cache) | **0.086 s** (`0.10 s` @ 512M) | 4.22 s | **49x faster** |
+| **Peak RAM (`VmRSS` / own heap)** | **7.68 GiB / 104 MiB** | 29.46 GiB / 3.62 GiB | **35x less heap** |
+| **Peak16 throughput** (4 cores, no cache) | **2,762 req/s** (`4.0 ms` p50) | 154.5 req/s (`87.6 ms` p50) | **17.9x faster** |
+| **Open-loop `@1,500 req/s`** (`p50 / p99`) | **0.51 ms / 33.2 ms** (`99.8%` ok) | collapses (>155/s) | **10x+ open-loop** |
+| **Hard 512M / 1G / 2G / 4G RAM cap** (`MemorySwapMax=0`) | **74 / 93 / 134 / 341 req/s** (0 OOM) | OOM (<4G JVM) | **Runs in 512 MB** |
+| **Address** (Top-1 / norm House-1) | **97.50% / 97.07%** | 97.57% / 96.81% | **+0.26 pts house** |
+| **Global Prefix** (bias-less / country / 7 km bias, Top-5) | **60.48% / 71.34% / 91.27%** | 57.25% / — / — | **+3.23 pts bias-less** |
+| **Typo** (Top-1 / Top-5) | **64.67% / 77.32%** | 37.59% / 52.44% | **+24.9 pts Top-5** |
+| **Town / Town-Prefix** (Top-5) | **88.04% / 43.51%** | 84.67% / 38.97% | **+3.4 / +4.5 pts** |
+| **Miss false positives** (`n=364`) | **0.00%** | 0.00% | **0% FP** |
+| **Reverse 6,000** (`<=100m` / norm House-1 / speed) | **99.82% / 98.47% / 3,430 req/s** | 99.80% / 98.17% / 487 req/s | **7.0x faster** |
 
 <p align="center"><img src="docs/img/planet-load.webp" alt="Tachyon whole planet throughput on 8 GB and 2 GB RAM caps, disk footprint, and 7,250 req/s overload burst" width="100%"></p>
 
@@ -28,7 +43,7 @@ All 20,292 quality questions were drawn at random from the data both engines hol
 
 ## Quick start (10 seconds, no build required)
 
-Ready-to-use `v4` country shards (refreshed weekly from GraphHopper's Photon export, enriched with official open national address registers for `at`, `be`, `ch`, `cz`, `fr`, and `lu`) are published as OCI artifacts at [`ghcr.io/marselnenaj/tachyon/shards`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon%2Fshards).
+Ready-to-use `v4` country shards (refreshed weekly from GraphHopper's Photon export, enriched with 8 direct open national address registers — `at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `sk` — plus 31 permissive open-licensed Overture Maps countries, ~475M official addresses) are published as OCI artifacts at [`ghcr.io/marselnenaj/tachyon/shards`](https://github.com/marselnenaj/tachyon/pkgs/container/tachyon%2Fshards).
 
 ### Option 1: Docker Compose (zero local tools)
 
@@ -152,10 +167,10 @@ tachyon build --pbf austria-latest.osm.pbf --cc at --out shards
 
 <p align="center"><img src="docs/img/how-it-works.webp" alt="How Tachyon turns a keystroke into a ranked GeoJSON answer and how a shard is laid out" width="100%"></p>
 
-1. **One read-only `mmap` shard per country.** Nothing is parsed on startup. The OS kernel pages in hot sections on demand and reclaims pages cleanly under memory pressure.
-2. **Rank-ordered entries.** Entries are numbered by importance at build time, so posting lists naturally yield the best candidates first.
+1. **One read-only `mmap` shard per country with O(1) cold start.** `Shard::open` validates section layout in O(1) with `MADV_RANDOM` and opens 220 shards in parallel (~0.09 s cold start, 2.9 MiB idle heap). The OS kernel pages in only touched sections and reclaims them cleanly under memory pressure (`512M`–`4G` cgroup v2 caps).
+2. **Rank-ordered entries, selective house-number postings & WAND early-exit.** Entries are numbered by importance at build time, optional `\x1f<pc>` postcode and `\x1e<hn>` house-number postings intersect exact streets sequentially in `PostData`, and an exact importance upper bound stops scoring once top-k winners are mathematically locked.
 3. **32-bit folded letter masks, hot/cold split and AVX2.** Dictionary words carry a 32-bit folded letter mask so the typo scanner rejects non-matching words with AVX2 SIMD before any edit distance runs, and bit-packed hot entry rows separate scoring fields from cold display metadata.
-4. **Per-shard WordBloom filters.** Each shard packs a 1.25 byte/word bloom filter in its hot header. Cross-country routing skips irrelevant shards in RAM without faulting their dictionaries from disk, which keeps the entire planet fast even inside a 2 GB RAM cap.
+4. **Per-shard WordBloom filters, two-pass exact-first search & batched prefetch.** Each shard packs a 1.25 byte/word bloom filter in its hot header, multi-shard search finishes exact queries in Pass 1 before any typo scan runs, and page-aligned `MADV_WILLNEED` prefetching overlaps cold disk faults across postings and hot rows.
 5. **Simplified street polylines.** Streets store compact polylines indexed across grid cells for accurate, sub-millisecond `/reverse` lookups along long roads.
 6. **Zero-downtime hot-swap.** Drop fresh `.idx` files into `--data`. Tachyon detects changes within 30 seconds, warms only the new shards within available headroom, and swaps them in atomically without a restart.
 

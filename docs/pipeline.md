@@ -87,6 +87,7 @@ licence, Tachyon can read it and put its numbers first.
 | Switzerland | [swisstopo Gebaeudeadressverzeichnis](https://www.swisstopo.admin.ch) | Open Data | `--register ch:<path>` or `--register-dir <dir>` |
 | Czechia | [CUZK RUIAN](https://vdp.cuzk.cz) | Open Data | `--register cz:<path>` or `--register-dir <dir>` |
 | France | [IGN/Etalab BAN](https://adresse.data.gouv.fr) | Licence Ouverte 2.0 | `--register fr:<path>` or `--register-dir <dir>` |
+| Croatia | [DGU INSPIRE Address Register](https://geoportal.dgu.hr) | Otvorena dozvola RH | `--register hr:<path>` or `--register-dir <dir>` |
 | Luxembourg | [ACT BD-Adresses (CACLR)](https://data.public.lu) | CC0 | `--register lu:<path>` or `--register-dir <dir>` |
 | Slovakia | [Ministerstvo vnutra SR Register adries](https://data.slovensko.sk/datasety/b27f57f1-7e76-45e0-8968-631f9176b2e9) | CC0 | `--register sk:<path>` or `--register-dir <dir>` |
 | Others | Open CSV/TSV/GeoJSON/Overture exports | Per-source open licence | `--register <cc>:<path>` (see [docs/registers.md](registers.md)) |
@@ -186,11 +187,11 @@ Always build into a separate directory on the same filesystem so `mv` is atomic 
 
 ## Prebuilt OCI shards (GHCR)
 
-A weekly GitHub Actions workflow (`.github/workflows/shards.yml`) downloads the latest GraphHopper planet dump (resumable, plus the Austrian BEV address register for `at.idx`), runs `tachyon build --dump`, and pushes each country shard as an OCI artifact to `ghcr.io/marselnenaj/tachyon/shards`:
+A weekly GitHub Actions workflow (`.github/workflows/shards.yml`) downloads the latest GraphHopper planet dump (resumable, enriched with 8 direct open national address registers — `at`, `be`, `ch`, `cz`, `fr`, `hr`, `lu`, `sk` — plus 31 permissive open-licensed Overture Maps countries, ~475M official addresses), runs `tachyon build --dump` across 4 parallel matrix slices, and pushes each country shard as an OCI artifact to `ghcr.io/marselnenaj/tachyon/shards`:
 
 - Per-country tags: `:<cc>` (latest) and `:v4-<cc>` (pinned to shard format `v4`), e.g. `:at`, `:de`, `:ch`, `:us`, `:world`. Existing `:v3-<cc>` shards remain readable by `v0.2.0+`.
 - Catalog tag: `:index` / `:v4-index` (`shards.json` with all available country codes, byte sizes, `data_date`, and SHA-256 checksums).
-- Every artifact includes `ATTRIBUTION.txt` with ODbL 1.0 and BEV CC BY 4.0 notices.
+- Every artifact includes `ATTRIBUTION.txt` with ODbL 1.0 and all upstream open national/Overture register notices.
 
 ```sh
 oras pull ghcr.io/marselnenaj/tachyon/shards:at -o /var/lib/geocoder/staging

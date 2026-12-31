@@ -2,12 +2,13 @@
 
 This document is a chronological benchmark log tracking Tachyon from its initial prototype (7 December 2026) through the current **Format v4 (`TACHYON\x04`, rev 2)** release. Every measurement ran on one machine (32 threads, 62 GB RAM, NVMe SSD, Linux) against Photon 1.3.0 (plus Nominatim 5.3.3, Pelias and Typesense 30.2 in the five-engine regional suite) using the same OpenStreetMap export. How the query sets are built and judged is documented in [bench/README.md](../bench/README.md); raw JSON/CSV outputs live in `bench/results/`.
 
-## Latest results at a glance (`TACHYON\x04`, rev 2)
+## Latest results at a glance (`v0.2.22`, `TACHYON\x04` rev 2)
 
 Jump directly to the current numbers (the sections below preserve earlier baseline runs for comparison):
 
+- **[Worldwide 220-country planet benchmark (`v0.2.22` vs Photon 1.3.0)](#worldwide-220-country-benchmark-v0222-2026-12-31):** Same machine (`Intel Core i9-13900K`, 4 pinned cores `0-3`, `--answer-cache-mb 0`, `--no-warm`) and exact same Dec-7 OSM planet export (220 shards + `world.idx`, **10.02 GiB** vs Photon's 92 GiB, **9.1x smaller**): **0.086 s cold start** (`2.9 MiB` idle heap, `104 MiB` peak heap), **2,762.3 req/s Peak16** (**17.9x faster** than Photon's 154.5 req/s), **1,500 req/s open-loop** (`0.51 ms` p50 / `33.2 ms` p99), and **74.4 / 92.6 / 134.3 / 340.7 req/s** under hard **`512M` / `1G` / `2G` / `4G`** cgroup v2 RAM caps (`MemorySwapMax=0`, 0 OOMs). Beats Photon across worldwide 12,000-query quality (**97.07%** norm address house-1, **60.48%** bias-less / **71.34%** country / **91.27%** 7 km-bias prefix Top-5, **77.32%** typo Top-5 vs 52.44%, **88.04%** town Top-5, **0.00%** miss FP) and 6,000-point reverse (**99.82%** <=100m, **98.47%** norm house-1, **3,429.5 req/s** vs 487.3 req/s).
 - **[Format v4 sealed accuracy](#sealed-sets-v4-found-first-alone-and-planet):** Austria **93.7 %** (+8.3 pts vs Photon), Germany **93.0 %** (+8.6 pts, behind in none), Greece **94.0 %** (+3.8 pts, behind in none), Japan **92.6 %** (+12.7 pts, behind in none), 9-country neighbours **93.1 %** (+8.5 pts).
-- **[Format v4 planet load (8 GB & 2 GB RAM caps)](#planet-load-v4-8-gb-cap-and-2-gb-low-ram-cap-cpus-0-7-256-connections-open-loop):** Full planet (220 shards + `world.idx`, **9.51 GiB** / 10.21 GB on the Dec 8 baseline export including house-number `osm_type`/`osm_id` and localized admin names, **9.6x smaller** than Photon's 98.3 GB) sustains **3,625 req/s** under an 8 GB RAM cap (0.87 ms p50 / 6.81 ms p99, 4.29 cores, 0 errors; Photon < 50 req/s) and **757 req/s** under a hard **2 GB RAM cap** (1.21 ms p50, 0.98 cores, 0 errors, 0 OOMs). At 1,000 req/s: **0.69 ms p50**, **5.34 ms p99**, **0.99 CPU cores**, **143 MB** own heap. Cold start reaches ready in **3.0 s** on 8 GB and **7.0 s** on 2 GB.
+- **[Format v4 planet load (8 GB & 2 GB RAM caps, 8 cores)](#planet-load-v4-8-gb-cap-and-2-gb-low-ram-cap-cpus-0-7-256-connections-open-loop):** Full planet sustains **3,625 req/s** under an 8 GB RAM cap (0.87 ms p50 / 6.81 ms p99, 4.29 cores, 0 errors; Photon < 50 req/s) and **757 req/s** under a hard **2 GB RAM cap** (1.21 ms p50, 0.98 cores, 0 errors, 0 OOMs).
 - **[Reverse geocoding (v4)](#reverse-geocoding-v4-seed-8-found-first--in-first-three):** Austria **77.2 %** vs Photon 56.9 % (+20.3 pts, 0.1 ms cold p50), Greece **75.0 %** vs 60.2 % (+14.8 pts, 0.1 ms cold p50).
 - **[Five-engine regional comparison](#the-full-measurement-after-the-fixes-2026-12-09):** Tachyon 93.0 % / >= 3,000 req/s vs Photon 84.4 % / 50-100 req/s, Nominatim 64.2 % / 200 req/s, Pelias 63.6 % / 200 req/s, Typesense 61.2 % / < 25 req/s.
 - **[Where Photon is still better](#where-photon-is-better)** and **[What these numbers do not say](#what-these-numbers-do-not-say)**.
@@ -1070,6 +1071,49 @@ Remaining categories behind Photon (95 % interval excludes zero):
 Stage breakdown at 1,000/s (8 GB, ms/req): `expand 0.390` (down 15.0 % from `v3`'s `0.459`), `gather 0.165` (down 13.6 %
 from `0.191`), `score 0.332` (**down 44.3 %** from `0.596`), `json 0.020`, `write 0.014`, `queue 0.009`; total CPU
 **1.004 ms/req** (down 27.1 % from `1.378 ms/req`); own anonymous memory **143 MB** at 1,000/s (165 MB at 3,625/s).
+
+## Worldwide 220-country benchmark (`v0.2.22`, 2026-12-31)
+
+Measured apples-to-apples on one workstation (`Intel Core i9-13900K`, 62 GiB RAM, NVMe SSD, Linux `7.3.6`, **4 pinned cores `0-3`** via `taskset -c 0-3`) comparing **Tachyon `v0.2.22`** (`--workers 4 --io-workers 4 --no-warm --answer-cache-mb 0`) against **Photon 1.3.0** (`-Xms4g -Xmx8g`) on the **exact same Dec 7 OpenStreetMap planet export** (`374,128,522` objects; Tachyon built all 220 shards + `world.idx` in **11 min 14 s** = **10.02 GiB** / 10.76 GB on disk including selective `\x1e<norm_hn>` house-number postings, vs Photon's **92 GiB** / 98.3 GB).
+
+Queries use the MIT-licensed worldwide 66,000-query + 6,000-reverse corpus (`world-20261230` format, stratified 12,000-query quality subset across all 220 countries, 100 m address/house radius, 5 km town radius, coordinated-omission-free open-loop latency, and hard `systemd-run --user --scope` cgroup v2 memory caps with `MemorySwapMax=0` after evicting shard pages via `posix_fadvise(POSIX_FADV_DONTNEED)`).
+
+### Head-to-head: Tachyon `v0.2.22` vs Photon 1.3.0 (identical 4 pinned cores & OSM planet)
+
+| Metric | Tachyon `v0.2.22` | Photon 1.3.0 (`-Xmx8g`) | Tachyon vs Photon |
+| --- | ---: | ---: | --- |
+| Disk footprint (full planet) | **10.02 GiB** (`10.76 GB`) | 92 GiB (`98.3 GB`) | **9.1x smaller** |
+| Cold start ready (`/health` 200) | **0.086 s** (evicted cache) | 4.22 s | **49x faster** |
+| Idle own heap (`RssAnon`) | **2.9 MiB** | 570 MiB | **196x smaller** |
+| Peak memory (`VmRSS` / `RssAnon`) | **7.68 GiB / 104.0 MiB** | 29.46 GiB / 3.62 GiB | **3.8x less RSS / 35x less heap** |
+| Peak16 throughput (16 clients, 15 s) | **2,762.3 req/s** (`4.00 ms` p50, `34.28 ms` p99, 0 err) | 154.5 req/s (`87.60 ms` p50, `284.44 ms` p99, 0 err) | **17.9x faster** |
+| Open-loop `@25 req/s` (`p50 / p95 / p99`) | **1.08 / 8.53 / 17.80 ms** (`100%` ok) | 5.94 / 44.42 / 92.54 ms (`100%` ok) | **5.5x lower p50** |
+| Open-loop `@100 req/s` (`p50 / p95 / p99`) | **0.71 / 8.46 / 24.65 ms** (`100%` ok) | 11.51 / 98.70 / 152.22 ms (`100%` ok) | **16.2x lower p50** |
+| Open-loop `@500 req/s` (`p50 / p95 / p99`) | **0.57 / 7.28 / 20.21 ms** (`100%` ok) | collapses (>155/s max) | — |
+| Open-loop `@1,000 req/s` (`p50 / p95 / p99`) | **0.52 / 7.25 / 26.32 ms** (`100%` ok) | collapses | — |
+| Open-loop `@1,500 req/s` (`p50 / p95 / p99`) | **0.51 / 9.51 / 33.15 ms** (`99.83%` ok) | collapses | — |
+| Address (`n=4,362`) Top-1 / Top-5 | **97.50 % / 98.46 %** | 97.57 % / 98.85 % | level |
+| Address exact House-1 / norm House-1 | 96.08 % / **97.07 %** (House-5 norm **97.96 %**) | 96.70 % / 96.81 % (House-5 norm 98.40 %) | **+0.26 pts norm House-1** |
+| Global Prefix bias-less (`n=1,455`) Top-1 / Top-5 | **42.61 % / 60.48 %** (norm House-5 **60.14 %**) | 39.38 % / 57.25 % (norm House-5 56.91 %) | **+3.23 pts Top-1 & Top-5** |
+| Prefix with `countrycode=` (`n=1,455`) Top-1 / Top-5 | **52.23 % / 71.34 %** (norm House-5 **71.00 %**) | — | country-scoped |
+| Prefix with `~7 km` map bias (`n=1,455`) Top-1 / Top-5 | **81.99 % / 91.27 %** (norm House-5 **90.65 %**) | — | realistic map viewport |
+| Typo (`n=1,455`) Top-1 / Top-5 | **64.67 % / 77.32 %** | 37.59 % / 52.44 % | **+27.1 / +24.9 pts** |
+| Town (`n=2,909`) Top-1 / Top-5 | **78.82 % / 88.04 %** | 69.41 % / 84.67 % | **+9.4 / +3.4 pts** |
+| Town-Prefix (`n=1,455`) Top-1 / Top-5 | **24.74 % / 43.51 %** | 22.34 % / 38.97 % | **+2.4 / +4.5 pts** |
+| Miss false positives (`n=364`) | **0.00 %** (`0/364`) | 0.00 % (`0/364`) | tied |
+| Reverse (`n=6,000`, `layer=house`) `<=100m` / norm House-1 | **99.82 % / 98.47 %** (`97.55 %` raw) | 99.80 % / 98.17 % (`97.48 %` raw) | **+0.30 pts norm House-1** |
+| Reverse (`n=6,000`) speed & latency (`p50 / p95 / p99`) | **3,429.5 req/s** (`0.79 / 3.10 / 5.92 ms`) | 487.3 req/s (`14.70 / 28.34 / 42.51 ms`) | **7.0x faster, 18.6x lower p50** |
+
+### Hard cgroup v2 RAM caps (`v0.2.22`, full 220-shard planet, `MemorySwapMax=0`, 4 pinned cores)
+
+Every trial starts from an evicted page cache (`posix_fadvise(DONTNEED)` across all 220 shards), warms 400 random global queries inside the cap, and runs coordinated-omission-free open-loop ladders followed by 15 s closed-loop Peak8 saturation with zero OOM kills:
+
+| MemoryMax (`MemorySwapMax=0`) | Cold start | Own heap (`RssAnon`) | Sustained (`p99 < 1 s`) | Sustained (`p99 < 2 s`, >=99% ok) | Peak8 (15 s) | Peak8 `p50 / p95` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **512 MiB** | **0.10 s** | **31.7 MiB** | **10 req/s** (`27.0 ms` p50, `857 ms` p99) | **25 req/s** (`25.4 ms` p50, `1.25 s` p99, `100%` ok) | **74.4 req/s** | `26.4 / 513.7 ms` |
+| **1 GiB** | **0.10 s** | **35.0 MiB** | **25 req/s** (`19.7 ms` p50, `870 ms` p99) | **50 req/s** (`19.6 ms` p50, `1.27 s` p99, `100%` ok) | **92.6 req/s** | `22.4 / 410.9 ms` |
+| **2 GiB** | **0.10 s** | **40.4 MiB** | **100 req/s** (`12.8 ms` p50, `594 ms` p99) | **100 req/s** (`100%` ok) | **134.3 req/s** | `13.1 / 283.2 ms` |
+| **4 GiB** | **0.08 s** | **56.7 MiB** | **200 req/s** (`5.9 ms` p50, `272 ms` p99) | **200 req/s** (`100%` ok) | **340.7 req/s** | `5.2 / 115.0 ms` |
 
 ## Where Photon is better
 
