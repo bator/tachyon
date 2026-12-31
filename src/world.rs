@@ -635,13 +635,22 @@ impl World {
         }
         // Query `world.idx` first when present (at zero extra cost) so the country of its best place/landmark
         // hits (e.g. Eiffel Tower -> fr, Colosseum -> it, Via del Corso -> it, Lisbn -> pt, Toky -> jp) is
-        // always included in the country shards asked.
+        // always included in the country shards asked. For multi-word queries carrying digits (street addresses),
+        // `world.idx` holds neither streets nor house numbers: use exact-only lookup so it never runs `scan::typo`
+        // or 32x `without_words` passes on every global address query (keep typo search on 1-text-word digit
+        // queries like `"10115 Brlin"` or `"Prha 1"`, and retry full `world.idx` on total miss below).
+        let has_digit = p.q.chars().any(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
+        let world_exact_only = has_digit && search::words_of(&p.q, 0).iter().filter(|w| !w.as_bytes()[0].is_ascii_digit()).count() >= 2;
         let mut world_hits: Option<Vec<Hit>> = None;
         let mut world_ccs: Vec<usize> = Vec::new();
         let mut world_has_settlement = false;
         if let Some(w) = self.world.filter(|_| self.shards.len() > 1) {
             self.asked[w].fetch_add(1, Relaxed);
-            let wh = search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo)).0;
+            let wh = if world_exact_only {
+                search::search_memo_exact(&self.shards[w], w as u16, p, Some(&self.memo)).0
+            } else {
+                search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo)).0
+            };
             let g = &self.shards[w];
             for h in wh.iter().take(5) {
                 let e = g.ent(h.ent);
@@ -666,88 +675,13 @@ impl World {
         let (shards, guessed) = self.route(p, &world_ccs, world_has_settlement);
         let mut guessed_any = guessed > 0;
         let (mut hits, mut asked, mut any_full) = self.ask(p, &shards, guessed, world_hits);
-        let top_pc_mismatch = |hits: &[Hit], full: bool| -> bool {
-            !hits.is_empty() && {
-                let h = &hits[0];
-                let s = &self.shards[h.shard as usize];
-                let mode = crate::text::PostcodeMode::of(&s.meta.cc, &p.q);
-                let asia_han = matches!(
-                    mode,
-                    crate::text::PostcodeMode::Asia
-                        | crate::text::PostcodeMode::Han
-                        | crate::text::PostcodeMode::Caribbean
-                        | crate::text::PostcodeMode::Central
-                );
-                let parsed = search::parse_of(&p.q, mode);
-                let is_lettered_house = |q: &str, d: usize| {
-                    if d != 0 || !asia_han {
-                        return false;
-                    }
-                    let is_brunei_pc = q.len() == 6
-                        && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
-                        && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
-                    !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc)
-                };
-                let has_pc = parsed.nums.iter().any(|(q, d)| {
-                    (*d == 0 || *d >= 4)
-                        && q.len() >= 4
-                        && !is_lettered_house(q, *d)
-                        && !crate::text::is_house_number_in(q, &s.meta.cc)
-                        && !(s.meta.cc == "mx" && crate::text::is_mx_sn(q))
-                });
-                has_pc && {
-                    // A sole 4-digit number that already matched as a street house number (e.g. "1600 Pennsylvania Ave")
-                    // is not a mismatched postcode.
-                    if h.is_street_house() && parsed.nums.len() == 1 {
-                        return false;
-                    }
-                    let e = s.ent(h.ent);
-                    // A full-match town/city with no `postcode` field of its own (e.g. "6330 Ch" -> Cham) already
-                    // matched via `pc_towns` inside its shard.
-                    if full && e.kind == 0 && e.postcode == NONE {
-                        return false;
-                    }
-                    let epc = if e.postcode != NONE { s.str(e.postcode).as_deref().map(crate::text::norm_postcode) } else { None };
-                    let ename = if e.name != NONE { s.str(e.name).as_deref().map(crate::text::norm_postcode) } else { None };
-                    !parsed
-                        .nums
-                        .iter()
-                        .any(|(q, d)| (*d == 0 || *d >= 4) && (epc.as_deref() == Some(q.as_str()) || ename.as_deref() == Some(q.as_str())))
-                }
-            }
-        };
         let allow_houses = p.filter.as_deref().is_none_or(Filter::allows_house_number);
-        let has_digit = p.q.chars().any(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
-        let top_missing_house = allow_houses
-            && has_digit
-            && hits.first().is_some_and(|h| {
-                if h.is_street_house() {
-                    return false;
-                }
-                let s = &self.shards[h.shard as usize];
-                let e = s.ent(h.ent);
-                // Only retry on bare street hits that missed a queried house number — never on places
-                // (`"10115 Berlin"`, `"Praha 1"`), postcodes, POIs, or numbered highways (`"Route 66"`).
-                if e.kind != 1 {
-                    return false;
-                }
-                let qw = search::words_of(&p.q, s.effective_langs());
-                if !qw.iter().any(|w| w.as_bytes()[0].is_ascii_digit()) {
-                    return false;
-                }
-                let epc_words = (e.postcode != NONE).then(|| s.str(e.postcode)).flatten().map(|pc| search::words_of(&pc, 0));
-                let nwords = (e.name != NONE).then(|| s.str(e.name)).flatten().map(|name| search::words_of(&name, s.effective_langs()));
-                let all_digits_matched = qw.iter().filter(|w| w.as_bytes()[0].is_ascii_digit()).all(|dw| {
-                    epc_words.as_ref().is_some_and(|pw| pw.iter().any(|x| x == dw))
-                        || nwords.as_ref().is_some_and(|nw| nw.iter().any(|x| x == dw))
-                });
-                !all_digits_matched
-            });
+        let top_missing_house = allow_houses && has_digit && hits.first().is_some_and(|h| self.hit_missing_house(p, h));
         if guessed == 0 && self.shards.len() > 1 {
             // If `named()` / `world.idx` routed only to shards that returned zero hits, no full match, a missing
             // queried house number (e.g. "Pedro Domingo Murillo 6032, Montevideo" matching a Bolivian street
             // without house 6032), or a hit whose postcode disagrees with a queried postcode, fall back to `guess()`.
-            if hits.is_empty() || !any_full || top_missing_house || top_pc_mismatch(&hits, any_full) {
+            if hits.is_empty() || !any_full || top_missing_house || self.top_pc_mismatch(p, &hits, any_full) {
                 let retry: Vec<usize> = self.guess(p).into_iter().filter(|i| !asked.contains(i)).collect();
                 if !retry.is_empty() {
                     guessed_any = true;
@@ -819,7 +753,9 @@ impl World {
         // When strict all-word shard guessing found no full matching hit (for example an inflected Lithuanian town
         // like "Pabiržio" for "Pabiržis" or a typo in a multi-country deployment with >16 shards), try a bounded
         // Bloom + postcode relaxed shard guess with typos enabled (#64).
-        if p.typos && self.shards.len() > 1 && (hits.is_empty() || (!any_full && (top_pc_mismatch(&hits, any_full) || hits[0].score < 2.0)))
+        if p.typos
+            && self.shards.len() > 1
+            && (hits.is_empty() || (!any_full && (self.top_pc_mismatch(p, &hits, any_full) || hits[0].score < 2.0)))
         {
             let retry: Vec<usize> =
                 self.guess_relaxed(p).into_iter().filter(|&i| !asked.contains(&i) || (guessed_any && Some(i) != self.world)).collect();
@@ -853,6 +789,49 @@ impl World {
                     }
                 }
                 hits = more;
+            }
+        }
+        // Safety net for Finding #3: if `world.idx` ran exact-only on a multi-word digit query and every
+        // country fallback returned zero hits (e.g. typo on a numbered place like `"New Yrok 1"`), retry
+        // `world.idx` with full typo matching and query any newly discovered country shards.
+        if hits.is_empty() && world_exact_only && p.typos {
+            if let Some(w) = self.world.filter(|_| self.shards.len() > 1) {
+                let wh = search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo)).0;
+                if !wh.is_empty() {
+                    let g = &self.shards[w];
+                    let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
+                    let mut extra_ccs: Vec<usize> = Vec::new();
+                    for h in wh.iter().take(5) {
+                        let e = g.ent(h.ent);
+                        if e.adm == NONE {
+                            continue;
+                        }
+                        let Some(cc) = g.str(g.adm(e.adm).cc) else { continue };
+                        if let Some(i) = self.shards.iter().position(|s| s.meta.cc == cc) {
+                            if Some(i) != self.world
+                                && (!asked.contains(&i) || guessed_any)
+                                && !extra_ccs.contains(&i)
+                                && bbox_shards.as_ref().is_none_or(|a| a.contains(&i))
+                            {
+                                extra_ccs.push(i);
+                                if extra_ccs.len() >= 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !extra_ccs.is_empty() {
+                        let (more, more_asked, _) = self.ask(p, &extra_ccs, 0, Some(wh));
+                        for i in more_asked {
+                            if !asked.contains(&i) {
+                                asked.push(i);
+                            }
+                        }
+                        hits = more;
+                    } else {
+                        hits = self.merge(p, wh);
+                    }
+                }
             }
         }
         if !country_probe_hits.is_empty() {
@@ -1077,22 +1056,33 @@ impl World {
                 continue;
             }
             let dict = s.dict();
+            // Two-pass selective-first verification: check dictionary existence starting with the longest
+            // non-kind, non-last words before touching `AdmWords`, `AdmMemOff`, or `PostOff` (`score_range`),
+            // so 3-char prefix Bloom false-positive shards bail out on a single dictionary lookup under tight RAM caps.
+            let mut order = [0usize; search::MAX_WORDS];
+            for (k, slot) in order[..n].iter_mut().enumerate() {
+                *slot = k;
+            }
+            order[..n].sort_unstable_by(|&a, &b| {
+                let key = |k: usize| -> (u8, usize) {
+                    let w = words[k];
+                    let tier = if (skip_digits && w.as_bytes()[0].is_ascii_digit()) || (skip_kind && is_kind(w)) || is_qual(k, w) {
+                        2
+                    } else if k + 1 == n {
+                        1
+                    } else {
+                        0
+                    };
+                    (tier, usize::MAX - w.len())
+                };
+                key(a).cmp(&key(b))
+            });
             let mut all = true;
             let mut exact_last = false;
-            let mut max_adm_bytes = 0u64;
-            let mut min_post = u64::MAX;
-            let mut score_range = |lo: u32, hi: u32| {
-                let hi_cap = hi.min(lo.saturating_add(8));
-                let aw = s.adm_with(lo, hi_cap);
-                let mut ab = 0u64;
-                for &entry in aw.iter().take(16) {
-                    ab = ab.saturating_add(s.adm_member_bytes(entry as u32) as u64);
-                }
-                max_adm_bytes = max_adm_bytes.max(ab);
-                let pb = (s.post_bytes(lo, hi_cap) as u64).max(ab);
-                min_post = min_post.min(pb);
-            };
-            for (k, w) in words.iter().enumerate() {
+            let mut ranges = [(0u32, 0u32); search::MAX_WORDS];
+            let mut n_ranges = 0usize;
+            for &k in &order[..n] {
+                let w = words[k];
                 if skip_digits && w.as_bytes()[0].is_ascii_digit() {
                     continue;
                 }
@@ -1105,11 +1095,13 @@ impl World {
                         if n >= 2 && w.len() >= 4 && dict.find(w).is_some() {
                             exact_last = true;
                         }
-                        score_range(a, b);
+                        ranges[n_ranges] = (a, b);
+                        n_ranges += 1;
                         continue;
                     }
                 } else if let Some(id) = dict.find(w) {
-                    score_range(id, id + 1);
+                    ranges[n_ranges] = (id, id + 1);
+                    n_ranges += 1;
                     continue;
                 }
                 if n >= 2 {
@@ -1122,14 +1114,16 @@ impl World {
                                 dict.find(sf).is_some()
                             };
                             if sf_ok {
-                                score_range(st_id, st_id + 1);
+                                ranges[n_ranges] = (st_id, st_id + 1);
+                                n_ranges += 1;
                                 continue;
                             }
                         }
                     }
                 }
                 if let Some(alt_id) = crate::text::directional_alts(w, langs).iter().find_map(|&alt| dict.find(alt)) {
-                    score_range(alt_id, alt_id + 1);
+                    ranges[n_ranges] = (alt_id, alt_id + 1);
+                    n_ranges += 1;
                     continue;
                 }
                 if let Some(alt) = crate::text::uk_latin_to_translit(w, langs) {
@@ -1139,23 +1133,27 @@ impl World {
                             if n >= 2 && alt.len() >= 4 && dict.find(&alt).is_some() {
                                 exact_last = true;
                             }
-                            score_range(a, b);
+                            ranges[n_ranges] = (a, b);
+                            n_ranges += 1;
                             continue;
                         }
                     } else if let Some(alt_id) = dict.find(&alt) {
-                        score_range(alt_id, alt_id + 1);
+                        ranges[n_ranges] = (alt_id, alt_id + 1);
+                        n_ranges += 1;
                         continue;
                     }
                 }
                 if k + 1 == n {
                     if let Some(alt_id) = crate::text::short_abbr_expansion(w, langs).and_then(|alt| dict.find(&alt)) {
-                        score_range(alt_id, alt_id + 1);
+                        ranges[n_ranges] = (alt_id, alt_id + 1);
+                        n_ranges += 1;
                         continue;
                     }
                     let st = crate::text::synonym_of(w, syn);
-                    if st != *w {
+                    if st != w {
                         if let Some(alt_id) = dict.find(st) {
-                            score_range(alt_id, alt_id + 1);
+                            ranges[n_ranges] = (alt_id, alt_id + 1);
+                            n_ranges += 1;
                             continue;
                         }
                     }
@@ -1167,6 +1165,19 @@ impl World {
                 break;
             }
             if all {
+                let mut max_adm_bytes = 0u64;
+                let mut min_post = u64::MAX;
+                for &(lo, hi) in &ranges[..n_ranges] {
+                    let hi_cap = hi.min(lo.saturating_add(8));
+                    let aw = s.adm_with(lo, hi_cap);
+                    let mut ab = 0u64;
+                    for &entry in aw.iter().take(16) {
+                        ab = ab.saturating_add(s.adm_member_bytes(entry as u32) as u64);
+                    }
+                    max_adm_bytes = max_adm_bytes.max(ab);
+                    let pb = (s.post_bytes(lo, hi_cap) as u64).max(ab);
+                    min_post = min_post.min(pb);
+                }
                 // Prioritise shards that actually contain a queried postcode (via `\x1f<pc>` on v0.2.4+ shards or
                 // `place=postcode` dictionary entries on all shards) so small countries like LU/CH/AT/EE/LV/LT are
                 // never crowded out by larger neighbours with prefix-only matches (#63).
@@ -1370,13 +1381,185 @@ impl World {
         ranked.iter().take(4).map(|&(_, _, _, _, i)| i).collect()
     }
 
+    fn top_pc_mismatch(&self, p: &Query, hits: &[Hit], full: bool) -> bool {
+        let Some(h) = hits.first() else { return false };
+        let s = &self.shards[h.shard as usize];
+        let mode = crate::text::PostcodeMode::of(&s.meta.cc, &p.q);
+        let asia_han = matches!(
+            mode,
+            crate::text::PostcodeMode::Asia
+                | crate::text::PostcodeMode::Han
+                | crate::text::PostcodeMode::Caribbean
+                | crate::text::PostcodeMode::Central
+        );
+        let parsed = search::parse_of(&p.q, mode);
+        let is_lettered_house = |q: &str, d: usize| {
+            if d != 0 || !asia_han {
+                return false;
+            }
+            let is_brunei_pc =
+                q.len() == 6 && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic) && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
+            !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc)
+        };
+        let has_pc = parsed.nums.iter().any(|(q, d)| {
+            (*d == 0 || *d >= 4)
+                && q.len() >= 4
+                && !is_lettered_house(q, *d)
+                && !crate::text::is_house_number_in(q, &s.meta.cc)
+                && !(s.meta.cc == "mx" && crate::text::is_mx_sn(q))
+        });
+        if !has_pc {
+            return false;
+        }
+        // A sole 4-digit number that already matched as a street house number (e.g. "1600 Pennsylvania Ave")
+        // is not a mismatched postcode.
+        if h.is_street_house() && parsed.nums.len() == 1 {
+            return false;
+        }
+        let e = s.ent(h.ent);
+        // A full-match town/city with no `postcode` field of its own (e.g. "6330 Ch" -> Cham) already
+        // matched via `pc_towns` inside its shard.
+        if full && e.kind == 0 && e.postcode == NONE {
+            return false;
+        }
+        let epc = if e.postcode != NONE { s.str(e.postcode).as_deref().map(crate::text::norm_postcode) } else { None };
+        let ename = if e.name != NONE { s.str(e.name).as_deref().map(crate::text::norm_postcode) } else { None };
+        !parsed
+            .nums
+            .iter()
+            .any(|(q, d)| (*d == 0 || *d >= 4) && (epc.as_deref() == Some(q.as_str()) || ename.as_deref() == Some(q.as_str())))
+    }
+
+    fn hit_missing_house(&self, p: &Query, h: &Hit) -> bool {
+        if h.is_street_house() {
+            return false;
+        }
+        let s = &self.shards[h.shard as usize];
+        let e = s.ent(h.ent);
+        // Only treat bare street hits that missed a queried house number as missing — never places
+        // (`"10115 Berlin"`, `"Praha 1"`), postcodes, POIs, or numbered highways (`"Route 66"`).
+        if e.kind != 1 {
+            return false;
+        }
+        let qw = search::words_of(&p.q, s.effective_langs());
+        if !qw.iter().any(|w| w.as_bytes()[0].is_ascii_digit()) {
+            return false;
+        }
+        let epc_words = (e.postcode != NONE).then(|| s.str(e.postcode)).flatten().map(|pc| search::words_of(&pc, 0));
+        let nwords = (e.name != NONE).then(|| s.str(e.name)).flatten().map(|name| search::words_of(&name, s.effective_langs()));
+        let all_digits_matched = qw.iter().filter(|w| w.as_bytes()[0].is_ascii_digit()).all(|dw| {
+            epc_words.as_ref().is_some_and(|pw| pw.iter().any(|x| x == dw)) || nwords.as_ref().is_some_and(|nw| nw.iter().any(|x| x == dw))
+        });
+        !all_digits_matched
+    }
+
+    fn hit_unfound_pc_house(&self, p: &Query, h: &Hit) -> bool {
+        if h.is_street_house() {
+            return false;
+        }
+        let s = &self.shards[h.shard as usize];
+        let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::of(&s.meta.cc, &p.q));
+        if parsed.nums.len() < 2 {
+            return false;
+        }
+        let e = s.ent(h.ent);
+        e.kind != 2 || e.hnr == NONE
+    }
+
     fn ask(&self, p: &Query, shards: &[usize], guessed: usize, world_hits: Option<Vec<Hit>>) -> (Vec<Hit>, Vec<usize>, bool) {
         let world_done = world_hits.is_some();
+        let exact_from = shards.len().saturating_sub(guessed);
+        let to_ask = shards.iter().filter(|&&i| !(Some(i) == self.world && world_done)).count();
+        let has_non_exact = shards
+            .iter()
+            .enumerate()
+            .any(|(pos, &i)| !(Some(i) == self.world && world_done) && !(pos >= exact_from && Some(i) != self.world));
+        let plain = Query { typos: false, ..p.clone() };
+        // Two-pass exact-first multi-shard execution: when asking >= 2 shards on a multi-word query with typos
+        // enabled, run Phase A (`search_memo_pass1`, with Step-36 pre-intersection, `SplitMode::Exact`, and
+        // `kind_best`) on non-guessed shards and full non-typo `search_memo(&plain)` on guessed shards.
+        // If any country shard yields a full, digit- and postcode-satisfied match, skip Pass 2 completely.
+        // Otherwise, retain every Pass-1 shard that already finished Phase A (`exact_done == true`) and run
+        // `search_memo_pass2` ONLY on shards with `exact_done == false` — preserving 100% single-shard parity.
+        if p.typos && has_non_exact && to_ask >= 2 && search::words_of(&p.q, 0).len() >= 2 {
+            let mut pass1_hits: Vec<Hit> = Vec::new();
+            let mut done_hits: Vec<Hit> = Vec::new();
+            let mut done_shards: Vec<usize> = Vec::new();
+            let mut pass1_country_full = false;
+            let mut done_any_full = false;
+            for (pos, &i) in shards.iter().enumerate() {
+                if Some(i) == self.world && world_done {
+                    continue;
+                }
+                self.asked[i].fetch_add(1, Relaxed);
+                let exact = pos >= exact_from && Some(i) != self.world;
+                let (h, f, exact_done) = if exact {
+                    let (h, f) = search::search_memo(&self.shards[i], i as u16, &plain, Some(&self.memo));
+                    (h, f, true)
+                } else {
+                    search::search_memo_pass1(&self.shards[i], i as u16, p, Some(&self.memo))
+                };
+                let is_full = f && !h.is_empty();
+                if Some(i) != self.world {
+                    pass1_country_full |= is_full;
+                }
+                if exact_done {
+                    done_any_full |= is_full;
+                    done_shards.push(i);
+                    done_hits.extend(h.iter().copied());
+                }
+                pass1_hits.extend(h);
+            }
+            if pass1_country_full && !pass1_hits.is_empty() {
+                if p.limit == 0 {
+                    return (Vec::new(), shards.to_vec(), true);
+                }
+                let mut country_only: Vec<Hit> = pass1_hits.iter().copied().filter(|h| self.world != Some(h.shard as usize)).collect();
+                if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
+                    push_back_far(p, lon, lat, &mut country_only);
+                }
+                let best_country = self.merge(p, country_only);
+                let mut combined = world_hits.clone().unwrap_or_default();
+                combined.extend(pass1_hits);
+                if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
+                    push_back_far(p, lon, lat, &mut combined);
+                }
+                let merged = self.merge(p, combined);
+                let allow_houses = p.filter.as_deref().is_none_or(Filter::allows_house_number);
+                let has_digit = p.q.chars().any(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
+                let missing_house = allow_houses
+                    && has_digit
+                    && best_country.first().is_some_and(|h| self.hit_missing_house(p, h) || self.hit_unfound_pc_house(p, h));
+                if !merged.is_empty()
+                    && !missing_house
+                    && !self.top_pc_mismatch(p, &best_country, true)
+                    && !self.top_pc_mismatch(p, &merged, true)
+                {
+                    return (merged, shards.to_vec(), true);
+                }
+            }
+            // Pass 2: retain all shards with `exact_done == true` (exact matches, `SplitMode::Exact`, `kind_best`,
+            // and guessed shards) and run `search_memo_pass2` ONLY on shards that fell out of Phase A.
+            let mut hits: Vec<Hit> = world_hits.unwrap_or_default();
+            hits.extend(done_hits);
+            let mut any_full = done_any_full;
+            for &i in shards {
+                if (Some(i) == self.world && world_done) || done_shards.contains(&i) {
+                    continue;
+                }
+                let (h, f) = search::search_memo_pass2(&self.shards[i], i as u16, p, Some(&self.memo));
+                any_full |= f && !h.is_empty();
+                hits.extend(h);
+            }
+            if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
+                push_back_far(p, lon, lat, &mut hits);
+            }
+            return (self.merge(p, hits), shards.to_vec(), any_full);
+        }
+
         let mut hits: Vec<Hit> = world_hits.unwrap_or_default();
         let mut any_full = false;
         // (shards chosen for knowing the words as typed are asked for the words as typed)
-        let plain = Query { typos: false, ..p.clone() };
-        let exact_from = shards.len().saturating_sub(guessed);
         for (pos, &i) in shards.iter().enumerate() {
             if Some(i) == self.world && world_done {
                 continue;

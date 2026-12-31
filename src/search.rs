@@ -859,13 +859,57 @@ pub fn search_memo(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Ve
     (h, f)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchPass {
+    /// Complete single-shard execution (Phase A exact + Phase B typo/partial fallback).
+    Full,
+    /// Multi-shard Pass 1: executes Phase A verbatim (including Step-36 `speculative_exact = true`
+    /// pre-intersection, `is_unfound_pc_house`, `SplitMode::Exact`, and `kind_best`) without entering Phase B.
+    ExactOnly,
+    /// Single-pass non-typo probe without `without_words` / `without_comma_segments` (used for `world.idx`
+    /// multi-word digit queries so valid `nums.len() >= 2` or `unmatched == 1` places are never discarded).
+    NoPartial,
+    /// Multi-shard Pass 2 on shards whose Pass 1 returned `exact_done == false`: skips repeating Phase A.
+    Pass2,
+}
+
 /// `search_memo`, and whether an answer with every word was found with the words as typed (two words or more,
 /// no typo needed).
 pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
     let t = std::time::Instant::now();
-    let out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
+    let (h, f, typed, _) = search_shard_opts(s, shard, p, memo.filter(|m| m.enabled()), SearchPass::Full);
     stage::add(Stage::Shard, t);
-    out
+    (h, f, typed)
+}
+
+/// Multi-shard Pass 1 exact-only probe: runs Phase A verbatim (`speculative_exact = true`, `SplitMode::Exact`,
+/// `kind_best`, `is_unfound_pc_house`, and `stored::Typed` improvement) without entering typo scans or partial
+/// word-dropping (`without_words`). Returns `(hits, full, exact_done)` where `exact_done == true` guarantees
+/// `search_memo` would have returned this exact result without entering Phase B.
+pub(crate) fn search_memo_pass1(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
+    let t = std::time::Instant::now();
+    let (h, f, _, exact_done) = search_shard_opts(s, shard, p, memo.filter(|m| m.enabled()), SearchPass::ExactOnly);
+    stage::add(Stage::Shard, t);
+    (h, f, exact_done)
+}
+
+/// Multi-shard Pass 2 fallback for shards whose `search_memo_pass1` returned `exact_done == false`:
+/// skips repeating Phase A and goes straight to typo/split/partial fallback.
+pub(crate) fn search_memo_pass2(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool) {
+    let t = std::time::Instant::now();
+    let (h, f, _, _) = search_shard_opts(s, shard, p, memo.filter(|m| m.enabled()), SearchPass::Pass2);
+    stage::add(Stage::Shard, t);
+    (h, f)
+}
+
+/// Single-pass non-typo probe for `world.idx` multi-word digit queries: disables typo scans and
+/// `without_words` / `without_comma_segments` without discarding `nums.len() >= 2` or `unmatched == 1` places.
+pub(crate) fn search_memo_exact(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool) {
+    let t = std::time::Instant::now();
+    let plain = Query { typos: false, ..p.clone() };
+    let (h, f, _, _) = search_shard_opts(s, shard, &plain, memo.filter(|m| m.enabled()), SearchPass::NoPartial);
+    stage::add(Stage::Shard, t);
+    (h, f)
 }
 
 type WordsEntry = (u64, std::rc::Rc<Vec<String>>, Option<usize>);
@@ -1222,11 +1266,11 @@ const STORED_LIMIT: usize = 48;
 /// A shard's answer. When it has no house of that number, the numbers of the streets it found are compared with the
 /// query as the map writes them ("Edif 17", "SK49"), respecting `p.filter`, `p.bbox`, street eligibility, typo damping,
 /// and postcode conflicts.
-fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
-    let strip = |(hits, full, kind_full): (Vec<RankedHit>, bool, bool)| -> (Vec<Hit>, bool, bool) {
-        (hits.into_iter().map(|r| r.hit).collect(), full, kind_full)
+fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> (Vec<Hit>, bool, bool, bool) {
+    let strip = |(hits, full, kind_full, exact_done): (Vec<RankedHit>, bool, bool, bool)| -> (Vec<Hit>, bool, bool, bool) {
+        (hits.into_iter().map(|r| r.hit).collect(), full, kind_full, exact_done)
     };
-    let mut out = search_shard_read(s, shard, p, memo);
+    let mut out = search_shard_read(s, shard, p, memo, pass);
     let Some(first) = out.0.first() else { return strip(out) };
     if (first.flags & HF_EXACT_HOUSE) != 0
         || !p.q.contains(|c: char| c.is_numeric())
@@ -1280,7 +1324,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     };
     if !improve(&mut out.0, &[]) && typed.has_label() && out.0.len() >= p.limit && p.limit < STORED_LIMIT {
         let checked_ents: Vec<u32> = out.0.iter().map(|r| r.hit.ent).collect();
-        let mut more = search_shard_read(s, shard, &Query { limit: STORED_LIMIT, ..p.clone() }, memo);
+        let mut more = search_shard_read(s, shard, &Query { limit: STORED_LIMIT, ..p.clone() }, memo, pass);
         if improve(&mut more.0, &checked_ents) {
             more.0.truncate(p.limit);
             return strip(more);
@@ -1289,11 +1333,24 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     strip(out)
 }
 
-fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<RankedHit>, bool, bool) {
+fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> (Vec<RankedHit>, bool, bool, bool) {
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
-    let out = search_shard_as(s, shard, p, memo, mode);
     use text::PostcodeMode as Mode;
-    if !matches!(mode, Mode::Asia | Mode::Han | Mode::Caribbean | Mode::Central) {
+    let dual_mode = matches!(mode, Mode::Asia | Mode::Han | Mode::Caribbean | Mode::Central);
+    // For dual-mode Asia/Caribbean shards in Pass 2, run `SearchPass::Full` when `mode` and `Default` parse
+    // differently so the comparison between both interpretations stays bit-for-bit identical to single-pass search.
+    let eff_pass = if pass == SearchPass::Pass2 && dual_mode {
+        let (read, read_plain) = (parse_of(&p.q, mode), parse_of(&p.q, Mode::Default));
+        if read.nums != read_plain.nums || read.text != read_plain.text {
+            SearchPass::Full
+        } else {
+            pass
+        }
+    } else {
+        pass
+    };
+    let out = search_shard_as(s, shard, p, memo, mode, eff_pass);
+    if !dual_mode {
         return out;
     }
     // "Building 38, Tegal" and "No.1 Basic Education Primary School" are names of objects. When the number read as
@@ -1314,29 +1371,39 @@ fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (
     if mode == Mode::Central && p.q.contains(crate::caribbean::ORDINALS) {
         crate::caribbean::plain_ordinals(&mut p.to_mut().q);
     }
-    let plain = search_shard_as(s, shard, &p, memo, text::PostcodeMode::Default);
+    let plain = search_shard_as(s, shard, &p, memo, text::PostcodeMode::Default, eff_pass);
     // (an object that has the "number" as a word of its name has more of the query than a town without the number)
     let as_word = read_plain.nums.len() < read.nums.len();
     // Towns of the Caribbean and Central America have names that stand in many countries, and a town without the number
     // would come before "Casa 13, San José" and "B20, San Rafael" themselves.
     let label = || read.text.split_whitespace().count() < read_plain.text.split_whitespace().count();
     if matches!(mode, Mode::Caribbean | Mode::Central) && !plain.0.is_empty() && (as_word || label()) {
-        return plain;
+        return (plain.0, plain.1, plain.2, out.3 && plain.3);
     }
     let score = |r: &[RankedHit]| r.first().map_or(f32::NEG_INFINITY, |h| h.hit.score);
+    let both_done = out.3 && plain.3;
     if plain.1 && !plain.0.is_empty() && (as_word || score(&plain.0) > score(&out.0)) {
-        plain
+        (plain.0, plain.1, plain.2, both_done)
     } else {
-        out
+        (out.0, out.1, out.2, both_done)
     }
 }
 
 /// A shard's answer when the house numbers and postcodes of the query are read by the rules of `mode`.
-fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: text::PostcodeMode) -> (Vec<RankedHit>, bool, bool) {
+/// Returns `(hits, full, typed, exact_done)` where `exact_done` is `true` whenever Phase A resolved the shard
+/// cleanly and Phase B (typo scans / `without_words`) would never have run.
+fn search_shard_as(
+    s: &Shard,
+    shard: u16,
+    p: &Query,
+    memo: Option<&Memo>,
+    mode: text::PostcodeMode,
+    pass: SearchPass,
+) -> (Vec<RankedHit>, bool, bool, bool) {
     let langs = s.effective_langs();
     let all = words_of(&p.q, langs);
     if all.is_empty() || s.n_ents == 0 {
-        return (vec![], false, false);
+        return (vec![], false, false, true);
     }
     let digit = |w: &str| w.as_bytes()[0].is_ascii_digit();
     let mut last_text = all.last().is_none_or(|w| !digit(w));
@@ -1363,7 +1430,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
         // unrelated countries never pollute.
         if let Some((cc, tail)) = text::strip_postal_country_prefix(p.q.trim()) {
             if !s.meta.cc.is_empty() && s.meta.cc != cc {
-                return (vec![], false, false);
+                return (vec![], false, false, true);
             }
             stripped_words = words_of(tail, langs);
             words = stripped_words.iter().take(MAX_WORDS).map(|w| text::synonym_of(w.as_str(), syn)).collect();
@@ -1392,9 +1459,11 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
     }
     SCRATCH.with(|m| {
         let sc = &mut *m.borrow_mut();
-        // Most queries are spelled right. From two words on, the words are first taken as typed; only when no
-        // entry has all of them are typos and sounds tried.
-        if words.len() >= 2 && p.typos {
+        // Phase A: Most queries are spelled right. From two words on, the words are first taken as typed with
+        // Step-36 pre-intersection (`speculative_exact = true`); only when Phase A does not resolve the shard
+        // are Phase B typo scans, `SplitMode::UnknownOnly`, and `without_words` tried.
+        let run_phase_a = words.len() >= 2 && (p.typos || pass == SearchPass::ExactOnly) && pass != SearchPass::Pass2;
+        if run_phase_a {
             let (mut hits, full, kind_full) =
                 run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
             let is_unfound_pc_house = |hs: &[RankedHit]| {
@@ -1418,7 +1487,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
                     }
                 }
                 if !unfound_pc_house {
-                    return (hits, true, true);
+                    return (hits, true, true, true);
                 }
             }
             let mut kind_best = (kind_full && !unfound_pc_house).then_some(hits);
@@ -1428,15 +1497,23 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
             if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact) {
                 let (shits, sfull, skind_full) = run(s, shard, p, mode, &sw, &nums, smask, last_text, false, true, None, sc, memo);
                 if sfull && !is_unfound_pc_house(&shits) {
-                    return (shits, true, true);
+                    return (shits, true, true, true);
                 }
                 if skind_full && kind_best.is_none() && !is_unfound_pc_house(&shits) {
                     kind_best = Some(shits);
                 }
             }
             if let Some(khits) = kind_best {
-                return (khits, false, false);
+                return (khits, false, false, true);
             }
+            if pass == SearchPass::ExactOnly {
+                return (Vec::new(), false, false, false);
+            }
+        } else if pass == SearchPass::ExactOnly {
+            // Single text word (`words.len() == 1`, e.g. `"19 Philipp"` or `"Praha 1"`): probe exact-only;
+            // if `p.typos` is true, report `exact_done = false` so Pass 2 can still run typo matching if needed.
+            let (hits, full, _) = run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, false, false, None, sc, memo);
+            return (hits, full, false, !p.typos);
         }
         let (mut hits, mut full, mut kind_full) =
             run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, p.typos, false, None, sc, memo);
@@ -1453,7 +1530,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
                 if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, split_mode) {
                     let (shits, sfull, skind_full) = run(s, shard, p, mode, &sw, &nums, smask, last_text, p.typos, false, None, sc, memo);
                     if sfull {
-                        return (shits, true, !p.typos);
+                        return (shits, true, !p.typos, true);
                     }
                     if !shits.is_empty() {
                         merge_split_hits(&mut hits, shits, p.limit);
@@ -1463,7 +1540,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
                 }
             }
         }
-        if !full && !kind_full && !nums.is_empty() && words.len() >= MIN_WORDS_TO_LEAVE_OUT {
+        if pass != SearchPass::NoPartial && !full && !kind_full && !nums.is_empty() && words.len() >= MIN_WORDS_TO_LEAVE_OUT {
             let cjk = words.iter().any(|w| w.chars().any(text::is_ngram_script));
             if !(cjk && !hits.is_empty()) {
                 let partial = without_words(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, sc, memo);
@@ -1474,7 +1551,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
                 }
             }
         }
-        if hits.is_empty() && !nums.is_empty() && p.q.contains(',') {
+        if pass != SearchPass::NoPartial && hits.is_empty() && !nums.is_empty() && p.q.contains(',') {
             hits = without_comma_segments(s, shard, p, mode, &nums, sc, memo);
         }
         if hits.is_empty() && ambiguous_hn_street && langs & text::EN != 0 {
@@ -1482,10 +1559,10 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
             let (hn_hits, hn_full, _) =
                 run(s, shard, p, mode, &words[1..], &hn_nums, after_comma_mask >> 1, last_text, p.typos, false, None, sc, memo);
             if !hn_hits.is_empty() {
-                return (hn_hits, hn_full, false);
+                return (hn_hits, hn_full, false, true);
             }
         }
-        (hits, full, full && !p.typos && words.len() >= 2)
+        (hits, full, full && !p.typos && words.len() >= 2, true)
     })
 }
 
@@ -2713,9 +2790,17 @@ fn run(
         (lon, lat, kx, kind_scale)
     });
     let ncands = cands.len();
-    let mut ent_pf_budget = 32usize;
-    s.prefetch_ent_blocks(cands, &mut ent_pf_budget);
+    let prefetch_cold = !nums.is_empty() && s.v4 && ncands <= 512;
     for (ci, &id) in cands.iter().enumerate() {
+        if ci & 127 == 0 {
+            let win = &cands[ci..(ci + 128).min(ncands)];
+            let mut ent_pf_budget = 24usize;
+            s.prefetch_ent_blocks(win, &mut ent_pf_budget);
+            if prefetch_cold {
+                let mut cold_pf_budget = 16usize;
+                s.prefetch_ent_cold_blocks(win, &mut cold_pf_budget);
+            }
+        }
         if ci + 4 < ncands {
             let near_id = cands[ci + 4];
             let far_id = cands[(ci + 12).min(ncands - 1)];
@@ -3280,9 +3365,17 @@ fn run(
         let (mut area_named, mut in_area) = (false, false);
         let mut exact_pc = false;
         let mut same_region_mismatch = false;
+        // Do not hand out house numbers from a street that did not match the queried street (#35):
+        // when a distinctive (non-kind) query word is missing or words were dropped in `without_words`,
+        // only allow house lookup if this street's own full display name matched (`cov >= 0.99`) with an
+        // exact distinctive name word.
+        let allow_street_house = e.kind != 1
+            || (!only_street_kind
+                && !swapped_street
+                && ((unmatched_non_kind == 0 && partial.is_none()) || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
         // (v4: postcode, house number and house numbers are in the cold record; skip it completely for
-        // candidates that have none of those fields according to their hot row)
-        if !nums.is_empty() && (e.nnum > 0 || e.has_pc || e.has_addr() || (e.kind == 0 && n_pc_towns > 0)) {
+        // candidates that have none of those fields according to their hot row or cannot match houses)
+        if !nums.is_empty() && ((e.nnum > 0 && allow_street_house) || e.has_pc || e.has_addr() || (e.kind == 0 && n_pc_towns > 0)) {
             s.ent_cold(&mut e);
         }
         // (a postcode is normalised once a query, however many candidates share it)
@@ -3311,10 +3404,6 @@ fn run(
                         && (t_st == NONE || ent_state == NONE || t_st == ent_state)
                 })
         };
-        // Do not hand out house numbers from a street that did not match the queried street (#35):
-        // when a distinctive (non-kind) query word is missing or words were dropped in `without_words`,
-        // only allow house lookup if this street's own full display name matched (`cov >= 0.99`) with an
-        // exact distinctive name word.
         if swapped_street {
             score -= 2.5;
         }
@@ -3322,10 +3411,6 @@ fn run(
         // damp its house-number boost so a neighbouring 1-edit street cannot outrank an exact existing street
         // when a house number is unmapped.
         let street_typo = e.kind == 1 && (name_typo || kind_swaps > 0);
-        let allow_street_house = e.kind != 1
-            || (!only_street_kind
-                && !swapped_street
-                && ((unmatched_non_kind == 0 && partial.is_none()) || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
         // "Norte 50 3820, Gustavo A. Madero" is not in the "Norte 50-A": the town has the letter
         if s.meta.cc == "mx" && e.kind == 1 && exact_name_mask & adm_near_exact & letter_mask & !dup_mask != 0 {
             score -= 0.3;

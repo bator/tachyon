@@ -9520,3 +9520,315 @@ fn wave1_routing_ranking_and_reverse_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave3_two_pass_exact_and_fallback_parity() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-wave3", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // `world.idx` knows "Springfield" in BOTH US and DE (forces >= 2 shards in `World::ask()`), plus "Praha 1",
+    // "Berlin", and "New York 1".
+    let mut bw = Builder::new("world", 0);
+    for (id, name, cc, lon, lat, imp) in [
+        (1, "Springfield", "us", -89.650, 39.781, 0.70),
+        (2, "Springfield", "de", 10.900, 49.900, 0.65),
+        (3, "Praha 1", "cz", 14.420, 50.088, 0.75),
+        (4, "Berlin", "de", 13.405, 52.520, 0.90),
+        (5, "New York 1", "us", -74.006, 40.712, 0.80),
+    ] {
+        bw.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::Place,
+            names: vec![name.into()],
+            cc: cc.into(),
+            lon,
+            lat,
+            importance: imp,
+            key: "place".into(),
+            value: "city".into(),
+            atype: "city".into(),
+            ..Default::default()
+        });
+    }
+    bw.finish(&dir.join("world.idx"), "test").unwrap();
+
+    let mut bus = Builder::new("us", text::country_langs("us"));
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 10,
+        kind: Kind::Street,
+        names: vec!["Oak Street".into()],
+        city: "Springfield".into(),
+        cc: "us".into(),
+        lon: -89.650,
+        lat: 39.781,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 11,
+        kind: Kind::House,
+        street: "Oak Street".into(),
+        housenumber: "42".into(),
+        city: "Springfield".into(),
+        cc: "us".into(),
+        lon: -89.650,
+        lat: 39.781,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Finding #1.3: 1-edit typo neighbour "Oaks Avenue" #42 must NOT beat `kind_best` "Oak Street" #42 on "Oak Avenue 42, Springfield"
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 12,
+        kind: Kind::Street,
+        names: vec!["Oaks Avenue".into()],
+        city: "Springfield".into(),
+        cc: "us".into(),
+        lon: -89.651,
+        lat: 39.782,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 13,
+        kind: Kind::House,
+        street: "Oaks Avenue".into(),
+        housenumber: "42".into(),
+        city: "Springfield".into(),
+        cc: "us".into(),
+        lon: -89.651,
+        lat: 39.782,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 14,
+        kind: Kind::Place,
+        names: vec!["New York 1".into()],
+        cc: "us".into(),
+        lon: -74.006,
+        lat: 40.712,
+        importance: 0.80,
+        key: "place".into(),
+        value: "suburb".into(),
+        atype: "district".into(),
+        ..Default::default()
+    });
+    bus.finish(&dir.join("us.idx"), "test").unwrap();
+
+    let mut bde = Builder::new("de", text::country_langs("de"));
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 20,
+        kind: Kind::Street,
+        names: vec!["Lindenstraße".into()],
+        city: "Springfield".into(),
+        cc: "de".into(),
+        lon: 10.900,
+        lat: 49.900,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 21,
+        kind: Kind::House,
+        street: "Lindenstraße".into(),
+        housenumber: "14".into(),
+        city: "Springfield".into(),
+        cc: "de".into(),
+        lon: 10.900,
+        lat: 49.900,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Finding #1.2: 1-edit typo street "Lindestraße" #999 must NOT hijack exact "Lindenstraße" on "Lindenstraße 999, Springfield"
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 22,
+        kind: Kind::Street,
+        names: vec!["Lindestraße".into()],
+        city: "Springfield".into(),
+        cc: "de".into(),
+        lon: 10.901,
+        lat: 49.901,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 23,
+        kind: Kind::House,
+        street: "Lindestraße".into(),
+        housenumber: "999".into(),
+        city: "Springfield".into(),
+        cc: "de".into(),
+        lon: 10.901,
+        lat: 49.901,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Finding #1.1: compound street "Maria-Theresien-Straße" in Springfield + unrelated "Theresienstraße" in München
+    // (so "theresienstrasse" is in dict, forcing SplitMode::Exact rather than SplitMode::UnknownOnly)
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 24,
+        kind: Kind::Street,
+        names: vec!["Maria-Theresien-Straße".into()],
+        city: "Springfield".into(),
+        cc: "de".into(),
+        lon: 10.902,
+        lat: 49.902,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 25,
+        kind: Kind::Street,
+        names: vec!["Theresienstraße".into()],
+        city: "München".into(),
+        cc: "de".into(),
+        lon: 11.575,
+        lat: 48.148,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 26,
+        kind: Kind::Place,
+        names: vec!["Berlin".into()],
+        postcode: "10115".into(),
+        cc: "de".into(),
+        lon: 13.405,
+        lat: 52.520,
+        importance: 0.90,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bde.finish(&dir.join("de.idx"), "test").unwrap();
+
+    let mut bcz = Builder::new("cz", text::country_langs("cz"));
+    bcz.add(&Place {
+        osm_type: b'N',
+        osm_id: 30,
+        kind: Kind::Place,
+        names: vec!["Praha 1".into()],
+        cc: "cz".into(),
+        lon: 14.420,
+        lat: 50.088,
+        importance: 0.75,
+        key: "place".into(),
+        value: "suburb".into(),
+        atype: "district".into(),
+        ..Default::default()
+    });
+    bcz.finish(&dir.join("cz.idx"), "test").unwrap();
+
+    // Add 15 extra dummy country shards so total country shards = 18 (> REGIONAL_CAP = 16, disabling fallback_shards)
+    for k in 0..15u32 {
+        let cc = format!("x{k:02}");
+        let mut bx = Builder::new(&cc, 0);
+        bx.add(&Place {
+            osm_type: b'N',
+            osm_id: 1000 + k as u64,
+            kind: Kind::Place,
+            names: vec![format!("DummyTown{k}")],
+            cc: cc.clone(),
+            lon: 20.0 + k as f64,
+            lat: 10.0,
+            importance: 0.1,
+            key: "place".into(),
+            value: "village".into(),
+            atype: "city".into(),
+            ..Default::default()
+        });
+        bx.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    let top_props = |q: &str| -> serde_json::Value {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        v["features"][0]["properties"].clone()
+    };
+
+    // 1. Multi-shard exact Pass 1 finds DE house cleanly without falling into Pass 2
+    let p = top_props("Lindenstraße 14, Springfield");
+    assert_eq!(p["countrycode"].as_str(), Some("DE"), "{p}");
+    assert_eq!(p["housenumber"].as_str(), Some("14"), "{p}");
+
+    // 2. Multi-shard typo falls through Pass 1 cleanly into Pass 2 (`search_memo_pass2`)
+    let p = top_props("Lindnstraße 14, Springfield");
+    assert_eq!(p["countrycode"].as_str(), Some("DE"), "typo must fall through to Pass 2: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("14"), "{p}");
+
+    // 3. Multi-shard messy corporate address falls through Pass 1 into Pass 2 (`without_words` / comma segments)
+    let p = top_props("ACME GmbH, Lindenstraße 14, Springfield");
+    assert_eq!(p["countrycode"].as_str(), Some("DE"), "messy address must fall through to Pass 2: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("14"), "{p}");
+
+    // 4. Numbered place in `world.idx` + typos on >16 country shards (Finding #3)
+    let p = top_props("Praha 1");
+    assert_eq!(p["countrycode"].as_str(), Some("CZ"), "{p}");
+    assert_eq!(p["name"].as_str(), Some("Praha 1"), "{p}");
+
+    let p = top_props("Prha 1");
+    assert_eq!(p["countrycode"].as_str(), Some("CZ"), "1-word numbered-place typo on >16 shards must resolve: {p}");
+    assert_eq!(p["name"].as_str(), Some("Praha 1"), "{p}");
+
+    let p = top_props("10115 Brlin");
+    assert_eq!(p["countrycode"].as_str(), Some("DE"), "postcode + 1-word city typo on >16 shards must resolve: {p}");
+    assert_eq!(p["name"].as_str(), Some("Berlin"), "{p}");
+
+    let p = top_props("New Yrok 1");
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "multi-word numbered-place typo on >16 shards must resolve via world retry: {p}");
+    assert_eq!(p["name"].as_str(), Some("New York 1"), "{p}");
+
+    // 5. Finding #1.1: `SplitMode::Exact` preserved when Pass 1 falls through on unmapped house
+    let p = top_props("Maria Theresienstraße 999, Springfield");
+    assert_eq!(p["countrycode"].as_str(), Some("DE"), "SplitMode::Exact must survive Pass-1 fallthrough: {p}");
+    assert_eq!(p["name"].as_str(), Some("Maria-Theresien-Straße"), "{p}");
+
+    // 6. Finding #1.2: exact street is never hijacked by 1-edit typo neighbour with unmapped house
+    let p = top_props("Lindenstraße 999, Springfield");
+    assert_eq!(p["countrycode"].as_str(), Some("DE"), "{p}");
+    assert_eq!(p["name"].as_str(), Some("Lindenstraße"), "exact street must beat typo Lindestraße 999: {p}");
+
+    // 7. Finding #1.3: `kind_best` early return preserved over 1-edit typo street
+    let p = top_props("Oak Avenue 42, Springfield");
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "{p}");
+    assert_eq!(p["street"].as_str(), Some("Oak Street"), "kind_best Oak Street must beat typo Oaks Avenue: {p}");
+
+    // 8. `limit == 0` never panics or loops in two-pass ask()
+    let empty = w.search(&Query { q: "Lindenstraße 14, Springfield".into(), limit: 0, typos: true, ..Default::default() });
+    assert!(empty.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

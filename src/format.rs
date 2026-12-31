@@ -1106,18 +1106,58 @@ impl Num<'_> {
     }
 }
 
-/// Granularity of the per-shard `madvise(MADV_WILLNEED)` recent-page bitmap (64 KiB = 16 × 4 KiB pages,
-/// also aligned on 16 KiB and 64 KiB page kernels).
-const PREFETCH_SHIFT: usize = 16;
-/// Maximum contiguous 64 KiB chunks coalesced into a single `madvise` call (128 KiB).
+/// Maximum contiguous bytes coalesced into a single `madvise(MADV_WILLNEED)` call (128 KiB).
 #[cfg(any(unix, test))]
-const PREFETCH_MAX_CHUNKS: usize = 2;
-/// Epoch shift in seconds (`1 << 3 = 8s`) between checks for major-fault-driven bitmap resets so pages
-/// evicted under memory pressure are re-advised while warm RAM-resident workloads incur zero syscalls.
-const PREFETCH_EPOCH_SHIFT: u64 = 3;
+const PREFETCH_MAX_BYTES: usize = 128 * 1024;
+/// Tick shift in milliseconds (`1 << 9 = 512ms`) for checking major-fault-driven prefetch resets.
+/// Under heavy memory pressure (`>= 64` new major faults per tick) the bitmap resets promptly so evicted
+/// pages are re-advised; light fault rates wait 16 ticks (~8s), and warm RAM-resident workloads (`0` new
+/// major faults) never reset and execute zero `madvise` syscalls indefinitely.
+const PREFETCH_TICK_SHIFT: u64 = 9;
+const PREFETCH_SLOW_TICKS: u64 = 16;
+const PREFETCH_HEAVY_FAULTS: u64 = 64;
 /// Shards smaller than this stay resident trivially; skip allocating a prefetch bitmap or issuing `madvise`.
 #[cfg(unix)]
 const PREFETCH_MIN_FILE: usize = 1 << 20;
+
+/// Detects the OS hardware page shift (`12` for 4 KiB, `14` for 16 KiB, `16` for 64 KiB) once per process
+/// with zero `unsafe` and zero extra dependencies so `PrefetchMap` matches OS page alignment everywhere.
+#[cfg(unix)]
+fn os_page_shift() -> u8 {
+    static SHIFT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Read as _;
+            if let Ok(mut f) = File::open("/proc/self/smaps") {
+                let mut buf = [0u8; 1024];
+                if let Ok(n) = f.read(&mut buf) {
+                    if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+                        for line in s.lines() {
+                            if let Some(rest) = line.strip_prefix("KernelPageSize:") {
+                                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<usize>().ok()) {
+                                    let bytes = kb.saturating_mul(1024);
+                                    if bytes.is_power_of_two() {
+                                        return (bytes.trailing_zeros() as usize).clamp(12, 16) as u8;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            12
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            14
+        }
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
+        {
+            12
+        }
+    })
+}
 
 /// Process major page fault counter from `/proc/self/stat` (Linux only; returns `None` elsewhere).
 fn process_majflt() -> Option<u64> {
@@ -1132,13 +1172,15 @@ fn process_majflt() -> Option<u64> {
     }
 }
 
-/// Lock-free per-shard 64 KiB recent-page bitmap tracking which mmap regions were recently advised with
+/// Lock-free per-shard OS-page-aligned recent-page bitmap tracking which mmap regions were recently advised with
 /// `MADV_WILLNEED`. Warm lookups perform only a shared read-only `Relaxed` atomic load (zero cache-line
 /// bouncing and zero syscalls across worker threads). On Linux, epoch resets are gated on observed process
 /// major page faults so 100% RAM-resident workloads avoid periodic `madvise` bursts indefinitely.
 struct PrefetchMap {
     bits: Box<[AtomicU64]>,
+    shift: u8,
     epoch: AtomicU64,
+    last_reset: AtomicU64,
     last_majflt: AtomicU64,
     opened: Instant,
 }
@@ -1146,19 +1188,30 @@ struct PrefetchMap {
 impl PrefetchMap {
     fn new(file_len: usize) -> Self {
         #[cfg(unix)]
-        let bits = if file_len >= PREFETCH_MIN_FILE { Self::alloc_bits(file_len) } else { Box::default() };
+        let shift = os_page_shift();
+        #[cfg(not(unix))]
+        let shift = 12u8;
+        #[cfg(unix)]
+        let bits = if file_len >= PREFETCH_MIN_FILE { Self::alloc_bits(file_len, shift) } else { Box::default() };
         #[cfg(not(unix))]
         let bits = {
             let _ = file_len;
             Box::default()
         };
         let majflt = if bits.is_empty() { 0 } else { process_majflt().unwrap_or(0) };
-        Self { bits, epoch: AtomicU64::new(0), last_majflt: AtomicU64::new(majflt), opened: Instant::now() }
+        Self {
+            bits,
+            shift,
+            epoch: AtomicU64::new(0),
+            last_reset: AtomicU64::new(0),
+            last_majflt: AtomicU64::new(majflt),
+            opened: Instant::now(),
+        }
     }
 
     #[cfg(any(unix, test))]
-    fn alloc_bits(file_len: usize) -> Box<[AtomicU64]> {
-        let chunks = file_len.div_ceil(1usize << PREFETCH_SHIFT);
+    fn alloc_bits(file_len: usize, shift: u8) -> Box<[AtomicU64]> {
+        let chunks = file_len.div_ceil(1usize << shift);
         let words = chunks.div_ceil(64);
         (0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice()
     }
@@ -1169,18 +1222,29 @@ impl PrefetchMap {
     }
 
     #[inline]
-    fn maybe_reset_at_with_faults(&self, now_epoch: u64, cur_majflt: impl FnOnce() -> Option<u64>) {
+    fn maybe_reset_at_with_faults(&self, now_tick: u64, cur_majflt: impl FnOnce() -> Option<u64>) {
         if self.bits.is_empty() {
             return;
         }
         let prev = self.epoch.load(Ordering::Relaxed);
-        if now_epoch > prev && self.epoch.compare_exchange(prev, now_epoch, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-            if let Some(cur) = cur_majflt() {
-                let prev_flt = self.last_majflt.fetch_max(cur, Ordering::Relaxed);
-                if cur <= prev_flt {
-                    return;
+        if now_tick > prev && self.epoch.compare_exchange(prev, now_tick, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let since_reset = now_tick.saturating_sub(self.last_reset.load(Ordering::Relaxed));
+            match cur_majflt() {
+                Some(cur) => {
+                    let prev_flt = self.last_majflt.load(Ordering::Relaxed);
+                    let delta = cur.saturating_sub(prev_flt);
+                    if delta == 0 || (delta < PREFETCH_HEAVY_FAULTS && since_reset < PREFETCH_SLOW_TICKS) {
+                        return;
+                    }
+                    self.last_majflt.fetch_max(cur, Ordering::Relaxed);
+                }
+                None => {
+                    if since_reset < PREFETCH_SLOW_TICKS {
+                        return;
+                    }
                 }
             }
+            self.last_reset.fetch_max(now_tick, Ordering::Relaxed);
             for slot in &self.bits {
                 slot.store(0, Ordering::Relaxed);
             }
@@ -1192,26 +1256,27 @@ impl PrefetchMap {
         if self.bits.is_empty() {
             return;
         }
-        let now_epoch = self.opened.elapsed().as_secs() >> PREFETCH_EPOCH_SHIFT;
-        if now_epoch > self.epoch.load(Ordering::Relaxed) {
-            self.maybe_reset_at_with_faults(now_epoch, process_majflt);
+        let now_tick = (self.opened.elapsed().as_millis() as u64) >> PREFETCH_TICK_SHIFT;
+        if now_tick > self.epoch.load(Ordering::Relaxed) {
+            self.maybe_reset_at_with_faults(now_tick, process_majflt);
         }
     }
 
-    /// Syncs epoch and major-fault baseline after `Shard::warm` finishes so freshly warmed bits are not
-    /// immediately wiped on the first query when startup warming spans an epoch boundary.
+    /// Syncs tick and major-fault baseline after `Shard::warm` finishes so freshly warmed bits are not
+    /// immediately wiped on the first query when startup warming spans a tick boundary.
     fn sync_epoch(&self) {
         if self.bits.is_empty() {
             return;
         }
-        let now_epoch = self.opened.elapsed().as_secs() >> PREFETCH_EPOCH_SHIFT;
-        self.epoch.fetch_max(now_epoch, Ordering::Relaxed);
+        let now_tick = (self.opened.elapsed().as_millis() as u64) >> PREFETCH_TICK_SHIFT;
+        self.epoch.fetch_max(now_tick, Ordering::Relaxed);
+        self.last_reset.fetch_max(now_tick, Ordering::Relaxed);
         if let Some(cur) = process_majflt() {
             self.last_majflt.fetch_max(cur, Ordering::Relaxed);
         }
     }
 
-    /// Marks only 64 KiB chunks completely covered by `[off, off + len)` so partial boundary chunks shared
+    /// Marks only page chunks completely covered by `[off, off + len)` so partial boundary chunks shared
     /// with cold sections are still eligible for `MADV_WILLNEED`.
     fn mark_range(&self, file_len: usize, off: usize, len: usize) {
         if self.bits.is_empty() || len == 0 || off >= file_len {
@@ -1221,9 +1286,10 @@ impl PrefetchMap {
         if end <= off {
             return;
         }
-        let chunk_bytes = 1usize << PREFETCH_SHIFT;
+        let shift = self.shift as usize;
+        let chunk_bytes = 1usize << shift;
         let c0 = off.div_ceil(chunk_bytes);
-        let c1_excl = if end == file_len { file_len.div_ceil(chunk_bytes) } else { end >> PREFETCH_SHIFT };
+        let c1_excl = if end == file_len { file_len.div_ceil(chunk_bytes) } else { end >> shift };
         for c in c0..c1_excl {
             if let Some(slot) = self.bits.get(c >> 6) {
                 slot.fetch_or(1u64 << (c & 63), Ordering::Relaxed);
@@ -1233,11 +1299,11 @@ impl PrefetchMap {
 
     #[cfg(any(unix, test))]
     #[inline]
-    fn flush_run(file_len: usize, rs: usize, run_end: usize, budget: &mut usize, advise: &mut impl FnMut(usize, usize)) {
+    fn flush_run(shift: usize, file_len: usize, rs: usize, run_end: usize, budget: &mut usize, advise: &mut impl FnMut(usize, usize)) {
         if *budget == 0 || rs >= run_end {
             return;
         }
-        let chunk_bytes = 1usize << PREFETCH_SHIFT;
+        let chunk_bytes = 1usize << shift;
         let Some(byte_start) = rs.checked_mul(chunk_bytes) else { return };
         if byte_start >= file_len {
             return;
@@ -1250,7 +1316,7 @@ impl PrefetchMap {
         }
     }
 
-    /// Claims up to `PREFETCH_MAX_CHUNKS` newly-cold 64 KiB chunks covering `[off, off + len)` clamped to
+    /// Claims up to `PREFETCH_MAX_BYTES` of newly-cold OS-page chunks covering `[off, off + len)` clamped to
     /// `file_len`, invoking `advise(byte_start, byte_len)` for each contiguous claimed run while `*budget > 0`.
     #[cfg(any(unix, test))]
     fn advise_range_with(&self, file_len: usize, off: usize, len: usize, budget: &mut usize, mut advise: impl FnMut(usize, usize)) {
@@ -1261,8 +1327,10 @@ impl PrefetchMap {
         if end <= off {
             return;
         }
-        let c0 = off >> PREFETCH_SHIFT;
-        let c1 = ((end - 1) >> PREFETCH_SHIFT).min(c0.saturating_add(PREFETCH_MAX_CHUNKS - 1));
+        let shift = self.shift as usize;
+        let max_chunks = (PREFETCH_MAX_BYTES >> shift).max(1);
+        let c0 = off >> shift;
+        let c1 = ((end - 1) >> shift).min(c0.saturating_add(max_chunks - 1));
         let mut run_start: Option<usize> = None;
         let mut run_end: usize = 0;
 
@@ -1272,7 +1340,7 @@ impl PrefetchMap {
             let Some(slot) = self.bits.get(w) else { break };
             if (slot.load(Ordering::Relaxed) & bit) != 0 {
                 if let Some(rs) = run_start.take() {
-                    Self::flush_run(file_len, rs, run_end, budget, &mut advise);
+                    Self::flush_run(shift, file_len, rs, run_end, budget, &mut advise);
                     if *budget == 0 {
                         return;
                     }
@@ -1284,7 +1352,7 @@ impl PrefetchMap {
             }
             if (slot.fetch_or(bit, Ordering::Relaxed) & bit) != 0 {
                 if let Some(rs) = run_start.take() {
-                    Self::flush_run(file_len, rs, run_end, budget, &mut advise);
+                    Self::flush_run(shift, file_len, rs, run_end, budget, &mut advise);
                     if *budget == 0 {
                         return;
                     }
@@ -1300,7 +1368,7 @@ impl PrefetchMap {
             }
         }
         if let Some(rs) = run_start {
-            Self::flush_run(file_len, rs, run_end, budget, &mut advise);
+            Self::flush_run(shift, file_len, rs, run_end, budget, &mut advise);
         }
     }
 }
@@ -1319,7 +1387,7 @@ pub struct Shard {
     pub ident: (std::path::PathBuf, u64, u64, i64, i64),
     /// `category::tier` per class, filled on first use
     class_tiers: std::sync::OnceLock<Vec<i8>>,
-    /// Per-shard 64 KiB recent-page bitmap for batched `madvise(MADV_WILLNEED)` page-cache prefetching
+    /// Per-shard 4 KiB recent-page bitmap for batched `madvise(MADV_WILLNEED)` page-cache prefetching
     prefetch: PrefetchMap,
 }
 
@@ -1511,6 +1579,12 @@ impl Shard {
         let prefetch = PrefetchMap::new(map.len());
         let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident, class_tiers: std::sync::OnceLock::new(), prefetch };
         shard.validate_tables(path)?;
+        // Disable kernel blind 128 KiB speculative readahead on single-page random mmap faults so tight
+        // RAM caps (512M/1G) do not suffer 32x page-cache pollution; explicit batched `MADV_WILLNEED`
+        // prefetching still issues coalesced read-ahead up to 128 KiB where needed, and `Shard::warm`
+        // populates in 4 MiB chunks. Applied once per shard after validation (zero VMA splitting).
+        #[cfg(unix)]
+        let _ = shard.map.advise(memmap2::Advice::Random);
         Ok(shard)
     }
     /// Verifies that every offset table in the shard is monotonic, within its data section, and matches `meta`
@@ -1646,13 +1720,19 @@ impl Shard {
                     return done;
                 }
                 let n = (end - at).min(PIECE).min(*budget);
+                // `Shard::open` sets `MADV_RANDOM` (`VM_RAND_READ`) to stop 128 KiB speculative readahead on
+                // single-page random faults, which also suppresses synchronous readahead inside Linux
+                // `MADV_POPULATE_READ`. Issue batched 256 KiB `MADV_WILLNEED` calls first (`force_page_cache_ra`
+                // ignores `VM_RAND_READ` without splitting VMAs), then populate/touch the pages.
+                #[cfg(unix)]
+                for ra in (at..at + n).step_by(256 << 10) {
+                    let _ = self.map.advise_range(memmap2::Advice::WillNeed, ra, (at + n - ra).min(256 << 10));
+                }
                 #[cfg(target_os = "linux")]
                 let populated = self.map.advise_range(memmap2::Advice::PopulateRead, at, n).is_ok();
                 #[cfg(not(target_os = "linux"))]
                 let populated = false;
                 if !populated {
-                    #[cfg(unix)]
-                    let _ = self.map.advise_range(memmap2::Advice::WillNeed, at, n);
                     let mut sum = 0u8;
                     for p in (at..at + n).step_by(4096) {
                         // SAFETY: `p` is within `at..at + n <= end <= self.map.len()`, so `&self.map[p]` is a valid mapped byte.
@@ -1686,7 +1766,7 @@ impl Shard {
     pub fn begin_prefetch(&self) {
         self.prefetch.maybe_reset();
     }
-    /// Advises the OS page cache (`MADV_WILLNEED`) for up to 128 KiB of newly-cold 64 KiB chunks covering
+    /// Advises the OS page cache (`MADV_WILLNEED`) for up to 128 KiB of newly-cold 4 KiB chunks covering
     /// `[off, off + len)`, decrementing `*budget` once per issued syscall.
     #[inline]
     pub fn prefetch_range(&self, off: usize, len: usize, budget: &mut usize) {
@@ -1766,6 +1846,18 @@ impl Shard {
             let (o, l) = self.sec[Sec::EntData as usize];
             (o, l, cast(self.s(Sec::EntBlocks)), ENT_BLOCK)
         };
+        self.prefetch_blocks_in(cands, sec_off, sec_len, offs, blk_size, budget);
+    }
+    /// Batches `MADV_WILLNEED` for v4 `EntCold` blocks referenced by `cands` on numeric queries where
+    /// candidates decode postcodes/house numbers, turning serialized cold-record faults into parallel read-ahead.
+    pub fn prefetch_ent_cold_blocks(&self, cands: &[u32], budget: &mut usize) {
+        if !self.v4 || self.prefetch.is_disabled() || *budget == 0 || cands.is_empty() {
+            return;
+        }
+        let (sec_off, sec_len) = self.sec[Sec::EntCold as usize];
+        self.prefetch_blocks_in(cands, sec_off, sec_len, cast(self.s(Sec::EntColdOff)), HOT_BLOCK, budget);
+    }
+    fn prefetch_blocks_in(&self, cands: &[u32], sec_off: usize, sec_len: usize, offs: &[u64], blk_size: usize, budget: &mut usize) {
         if sec_len == 0 || offs.is_empty() {
             return;
         }
@@ -3194,18 +3286,20 @@ mod tests {
         // Synthetic 300 KiB file (= 5 chunks: 4×64 KiB + 44 KiB tail)
         let file_len = 300 * 1024;
         let pm = PrefetchMap {
-            bits: PrefetchMap::alloc_bits(file_len),
+            bits: PrefetchMap::alloc_bits(file_len, 12),
+            shift: 12,
             epoch: AtomicU64::new(0),
+            last_reset: AtomicU64::new(0),
             last_majflt: AtomicU64::new(10),
             opened: Instant::now(),
         };
         assert!(!pm.is_disabled());
 
-        // Coalesces 2 contiguous cold chunks (up to 128 KiB) into 1 call, 64 KiB aligned.
+        // Coalesces up to 32 contiguous cold 4 KiB chunks (128 KiB) into 1 call, 4 KiB aligned.
         let mut budget = 4;
         calls.clear();
         pm.advise_range_with(file_len, 4096, 200 * 1024, &mut budget, |s, n| calls.push((s, n)));
-        assert_eq!(calls, vec![(0, 128 * 1024)]);
+        assert_eq!(calls, vec![(4096, 128 * 1024)]);
         assert_eq!(budget, 3);
 
         // Second identical range hits warm fast path: zero calls, zero budget spent.
@@ -3222,46 +3316,70 @@ mod tests {
         assert_eq!(calls, vec![(256 * 1024, 44 * 1024)]);
         assert_eq!(budget, 2);
 
-        // Budget == 0 does NOT mark cold chunks (chunk 2 and chunk 3 remain unadvised).
+        // Budget == 0 does NOT mark cold chunks (chunks at 160..224 KiB remain unadvised).
         let mut zero_budget = 0;
         calls.clear();
-        pm.advise_range_with(file_len, 128 * 1024, 128 * 1024, &mut zero_budget, |s, n| calls.push((s, n)));
+        pm.advise_range_with(file_len, 160 * 1024, 64 * 1024, &mut zero_budget, |s, n| calls.push((s, n)));
         assert!(calls.is_empty());
-        // Now advise chunk 2..3 with real budget -> still cold!
-        pm.advise_range_with(file_len, 128 * 1024, 128 * 1024, &mut budget, |s, n| calls.push((s, n)));
-        assert_eq!(calls, vec![(128 * 1024, 128 * 1024)]);
+        // Now advise 160..224 KiB with real budget -> still cold!
+        pm.advise_range_with(file_len, 160 * 1024, 64 * 1024, &mut budget, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(160 * 1024, 64 * 1024)]);
         assert_eq!(budget, 1);
 
-        // Warm epoch rollover with unchanged majflt preserves bits (zero syscalls on RAM-resident servers).
-        pm.maybe_reset_at_with_faults(1, || Some(10));
+        // Warm rollover with unchanged majflt preserves bits (zero syscalls on RAM-resident servers).
+        pm.maybe_reset_at_with_faults(16, || Some(10));
         calls.clear();
-        pm.advise_range_with(file_len, 0, 64 * 1024, &mut budget, |s, n| calls.push((s, n)));
+        pm.advise_range_with(file_len, 4096, 64 * 1024, &mut budget, |s, n| calls.push((s, n)));
         assert!(calls.is_empty());
         assert_eq!(budget, 1);
 
-        // Epoch rollover with new major faults clears bitmap so evicted chunks are re-advised.
-        pm.maybe_reset_at_with_faults(2, || Some(11));
+        // Light fault rate waits for the slow window (16 ticks), then clears bitmap.
+        pm.maybe_reset_at_with_faults(17, || Some(11));
         calls.clear();
         pm.advise_range_with(file_len, 0, 64 * 1024, &mut budget, |s, n| calls.push((s, n)));
         assert_eq!(calls, vec![(0, 64 * 1024)]);
         assert_eq!(budget, 0);
 
-        // `mark_range` only marks completely covered 64 KiB chunks (leaves partial boundary chunks cold).
-        pm.maybe_reset_at_with_faults(3, || None);
-        pm.mark_range(file_len, 4096, 130 * 1024); // covers 4 KiB..134 KiB -> only chunk 1 (64..128 KiB) is fully covered!
+        // Heavy fault pressure (>= PREFETCH_HEAVY_FAULTS) resets immediately on the very next tick!
+        pm.maybe_reset_at_with_faults(18, || Some(11 + PREFETCH_HEAVY_FAULTS));
+        let mut b_heavy = 2;
+        calls.clear();
+        pm.advise_range_with(file_len, 0, 64 * 1024, &mut b_heavy, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(0, 64 * 1024)]);
+        assert_eq!(b_heavy, 1);
+
+        // `mark_range` only marks completely covered 4 KiB chunks (leaves partial boundary chunks cold).
+        pm.maybe_reset_at_with_faults(18 + PREFETCH_SLOW_TICKS, || None);
+        pm.mark_range(file_len, 1024, 8192); // covers 1024..9216 -> only chunk 1 (4096..8192) is fully covered!
         let mut b2 = 4;
         calls.clear();
-        pm.advise_range_with(file_len, 0, 128 * 1024, &mut b2, |s, n| calls.push((s, n)));
-        assert_eq!(calls, vec![(0, 64 * 1024)]);
-        assert_eq!(b2, 3);
+        pm.advise_range_with(file_len, 0, 12 * 1024, &mut b2, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(0, 4096), (8192, 4096)]);
+        assert_eq!(b2, 2);
 
-        // `flush_run` clamps `run_end * 64 KiB` overflow cleanly to `file_len` instead of wrapping to 0.
+        // `flush_run` clamps `run_end * page_size` overflow cleanly to `file_len` instead of wrapping to 0.
         let mut b3 = 2;
         calls.clear();
-        let last_chunk = usize::MAX >> PREFETCH_SHIFT;
-        PrefetchMap::flush_run(usize::MAX, last_chunk, last_chunk + 1, &mut b3, &mut |s, n| calls.push((s, n)));
-        assert_eq!(calls, vec![(last_chunk << PREFETCH_SHIFT, usize::MAX - (last_chunk << PREFETCH_SHIFT))]);
+        let last_chunk = usize::MAX >> 12;
+        PrefetchMap::flush_run(12, usize::MAX, last_chunk, last_chunk + 1, &mut b3, &mut |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(last_chunk << 12, usize::MAX - (last_chunk << 12))]);
         assert_eq!(b3, 1);
+
+        // 16 KiB page kernel alignment deduplicates sub-page offsets without redundant `madvise` calls.
+        let pm16 = PrefetchMap {
+            bits: PrefetchMap::alloc_bits(file_len, 14),
+            shift: 14,
+            epoch: AtomicU64::new(0),
+            last_reset: AtomicU64::new(0),
+            last_majflt: AtomicU64::new(0),
+            opened: Instant::now(),
+        };
+        let mut b16 = 4;
+        calls.clear();
+        pm16.advise_range_with(file_len, 0, 4096, &mut b16, |s, n| calls.push((s, n)));
+        pm16.advise_range_with(file_len, 4096, 4096, &mut b16, |s, n| calls.push((s, n)));
+        assert_eq!(calls, vec![(0, 16 * 1024)]);
+        assert_eq!(b16, 3);
 
         // `wrap_grid_x` handles extreme i32 bounds without overflow.
         assert!((-18_000..18_000).contains(&wrap_grid_x(i32::MAX)));
