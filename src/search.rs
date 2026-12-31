@@ -3228,16 +3228,34 @@ fn run(
             let near_town = (!cls_cm & adm_near_exact & query_mask) != 0;
             score += if near_town { 1.4 } else { 1.1 };
         }
-        score += match (e.kind, e.rank >> 4) {
-            (0, 1) => 0.6,
-            (0, 2) => 0.45,
-            (0, 3) => 0.25,
-            (0, 4) => 0.3,
-            (0, 5) => 0.1,
-            (0, _) => 0.05,
-            (1, _) => 0.25,
-            _ => 0.0,
-        };
+        if nums.is_empty() && kind_mask == 0 {
+            score += match (e.kind, e.rank >> 4) {
+                (0, 1) => 0.60,
+                (0, 2) => 0.48,
+                (0, 3) => 0.35,
+                (0, 4) => 0.30,
+                (0, 5) => 0.10,
+                (0, _) => 0.05,
+                (1, _) => 0.20,
+                _ => 0.0,
+            };
+            // On pure place queries without numbers or street kinds, gently deprioritize namesake county polygons
+            // (`ATYPE = 5`) below cities/towns/villages while keeping states, countries, boroughs, and landmarks intact.
+            if e.kind == 0 && ent_atype(&e) == 5 {
+                score -= 0.25;
+            }
+        } else {
+            score += match (e.kind, e.rank >> 4) {
+                (0, 1) => 0.6,
+                (0, 2) => 0.45,
+                (0, 3) => 0.25,
+                (0, 4) => 0.3,
+                (0, 5) => 0.1,
+                (0, _) => 0.05,
+                (1, _) => 0.25,
+                _ => 0.0,
+            };
+        }
         // (accessories rank lower, unless the query asks for their kind)
         let tier = if e.kind == 2 && e.class != NONE { s.class_tier(e.class) } else { 0 };
         if tier < 0 && !any_cls && !has_tag_filter {
@@ -3900,7 +3918,15 @@ pub struct HitDebug {
 /// Cold diagnostic explainer for one returned hit. Never called on the normal serving path.
 pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let q_str = if p.filter.as_ref().and_then(|f| f.country.as_deref()).is_none() {
-        text::strip_country_qualifier(&p.q).map_or(p.q.as_str(), |(stripped, _)| stripped)
+        text::strip_country_qualifier(&p.q)
+            .map(|(stripped, _)| stripped)
+            .or_else(|| {
+                if p.lon.is_some() && p.lat.is_some() {
+                    return None;
+                }
+                text::trailing_country_qualifier(&p.q).filter(|&(_, cc, _)| s.meta.cc == cc).map(|(stripped, _, _)| stripped)
+            })
+            .unwrap_or(p.q.as_str())
     } else {
         p.q.as_str()
     };

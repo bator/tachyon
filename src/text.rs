@@ -2348,6 +2348,282 @@ fn strip_num_prefix(raw: &str) -> Option<&str> {
     rest.starts_with(|c: char| c.is_ascii_digit()).then_some(rest)
 }
 
+/// Trailing country name or ISO abbreviation after the last comma (`"Berlin, Germany"`, `"Zuidhrn, The Netherlands"`,
+/// `"Maminigui, Ivory Coast"`, `"London, UK"`). Returns `(before_comma, iso_cc, unambiguous)` where `unambiguous` is
+/// `false` for country names that also commonly appear as US states or notable cities outside that country (`Georgia`,
+/// `Lebanon`, `Peru`, `Cuba`, `Mexico`, `Jordan`, `Panama`, `Armenia`, `Liberia`, `Macedonia`, `Montenegro`,
+/// `San Marino`, etc.), allowing callers to merge country-shard candidates without suppressing domestic hits.
+pub fn trailing_country_qualifier(q: &str) -> Option<(&str, &'static str, bool)> {
+    let comma = q.rfind(',')?;
+    let before = q[..comma].trim();
+    if before.is_empty() || !before.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let after = q[comma + 1..].trim().trim_end_matches('.');
+    if after.len() < 2 || after.len() > 64 {
+        return None;
+    }
+    if let Some((_, cc)) = strip_country_qualifier(q) {
+        return Some((before, cc, true));
+    }
+    // Fold diacritics and normalize punctuation/whitespace into a compact lowercase key.
+    let folded = fold(after);
+    let mut norm = String::with_capacity(folded.len());
+    let mut prev_sp = true;
+    for c in folded.chars() {
+        if c.is_ascii_alphanumeric() {
+            norm.push(c);
+            prev_sp = false;
+        } else if !prev_sp {
+            norm.push(' ');
+            prev_sp = true;
+        }
+    }
+    let key = norm.trim();
+    if key.len() < 3 {
+        return None;
+    }
+    let (cc, unambiguous): (&'static str, bool) = match key {
+        // Europe
+        "germany" | "deutschland" | "allemagne" => ("de", true),
+        "austria" | "osterreich" | "oesterreich" => ("at", true),
+        "switzerland" | "schweiz" | "suisse" | "svizzera" => ("ch", true),
+        "france" => ("fr", true),
+        "italy" | "italia" => ("it", true),
+        "spain" | "espana" => ("es", true),
+        "portugal" => ("pt", true),
+        "netherlands" | "the netherlands" | "nederland" => ("nl", true),
+        "holland" => ("nl", false),
+        "belgium" | "belgie" | "belgique" => ("be", true),
+        "united kingdom" | "great britain" | "england" => ("gb", true),
+        "scotland" | "wales" => ("gb", false),
+        "ireland" => ("ie", false),
+        "sweden" | "sverige" => ("se", false),
+        "norway" | "norge" => ("no", false),
+        "denmark" | "danmark" => ("dk", false),
+        "finland" | "suomi" => ("fi", true),
+        "iceland" => ("is", true),
+        "poland" | "polska" => ("pl", false),
+        "czech republic" | "czechia" | "cesko" => ("cz", true),
+        "slovakia" | "slovensko" => ("sk", true),
+        "hungary" | "magyarorszag" => ("hu", true),
+        "romania" => ("ro", true),
+        "bulgaria" => ("bg", true),
+        "greece" => ("gr", false),
+        "croatia" | "hrvatska" => ("hr", true),
+        "slovenia" | "slovenija" => ("si", true),
+        "serbia" | "srbija" => ("rs", true),
+        "bosnia and herzegovina" | "bosnia" => ("ba", true),
+        "montenegro" => ("me", false),
+        "north macedonia" => ("mk", true),
+        "macedonia" => ("mk", false),
+        "albania" => ("al", true),
+        "kosovo" => ("xk", true),
+        "ukraine" => ("ua", true),
+        "russia" | "russian federation" => ("ru", true),
+        "belarus" => ("by", true),
+        "moldova" => ("md", true),
+        "estonia" | "eesti" => ("ee", true),
+        "latvia" | "latvija" => ("lv", true),
+        "lithuania" | "lietuva" => ("lt", true),
+        "luxembourg" => ("lu", false),
+        "liechtenstein" => ("li", true),
+        "andorra" => ("ad", false),
+        "monaco" => ("mc", false),
+        "san marino" => ("sm", false),
+        "malta" => ("mt", false),
+        "cyprus" => ("cy", false),
+        "faroe islands" => ("fo", true),
+        "greenland" => ("gl", true),
+        "gibraltar" => ("gi", true),
+        "isle of man" => ("im", true),
+        "jersey" => ("je", false),
+        "guernsey" => ("gg", false),
+        "turkey" | "turkiye" => ("tr", true),
+        // Americas
+        "united states" | "united states of america" => ("us", true),
+        "canada" => ("ca", true),
+        "mexico" => ("mx", false),
+        "argentina" => ("ar", true),
+        "brazil" | "brasil" => ("br", false),
+        "chile" => ("cl", false),
+        "colombia" => ("co", false),
+        "venezuela" => ("ve", true),
+        "peru" => ("pe", false),
+        "ecuador" => ("ec", true),
+        "bolivia" => ("bo", false),
+        "paraguay" => ("py", true),
+        "uruguay" => ("uy", true),
+        "guyana" => ("gy", true),
+        "suriname" => ("sr", true),
+        "french guiana" => ("gf", true),
+        "costa rica" => ("cr", true),
+        "panama" => ("pa", false),
+        "guatemala" => ("gt", true),
+        "honduras" => ("hn", true),
+        "el salvador" => ("sv", true),
+        "nicaragua" => ("ni", true),
+        "belize" => ("bz", false),
+        "cuba" => ("cu", false),
+        "dominican republic" => ("do", true),
+        "puerto rico" => ("pr", true),
+        "haiti" => ("ht", true),
+        "jamaica" => ("jm", false),
+        "trinidad and tobago" => ("tt", true),
+        "bahamas" | "the bahamas" => ("bs", true),
+        "barbados" => ("bb", false),
+        "antigua and barbuda" => ("ag", true),
+        "saint lucia" => ("lc", true),
+        "grenada" => ("gd", false),
+        "dominica" => ("dm", false),
+        "saint kitts and nevis" => ("kn", true),
+        "saint vincent and the grenadines" => ("vc", true),
+        "guadeloupe" => ("gp", true),
+        "martinique" => ("mq", true),
+        "curacao" => ("cw", true),
+        "aruba" => ("aw", true),
+        "bermuda" => ("bm", true),
+        "cayman islands" => ("ky", true),
+        "turks and caicos islands" => ("tc", true),
+        "british virgin islands" => ("vg", true),
+        "u s virgin islands" | "us virgin islands" => ("vi", true),
+        "falkland islands" => ("fk", true),
+        // Asia & Middle East
+        "japan" => ("jp", true),
+        "south korea" | "republic of korea" => ("kr", true),
+        "north korea" => ("kp", true),
+        "china" => ("cn", false),
+        "taiwan" => ("tw", true),
+        "hong kong" => ("hk", true),
+        "macau" | "macao" => ("mo", true),
+        "vietnam" | "viet nam" => ("vn", true),
+        "thailand" => ("th", true),
+        "indonesia" => ("id", true),
+        "malaysia" => ("my", true),
+        "philippines" => ("ph", true),
+        "singapore" => ("sg", true),
+        "india" => ("in", true),
+        "pakistan" => ("pk", true),
+        "bangladesh" => ("bd", true),
+        "sri lanka" => ("lk", true),
+        "nepal" => ("np", true),
+        "bhutan" => ("bt", true),
+        "maldives" => ("mv", true),
+        "myanmar" | "burma" => ("mm", true),
+        "cambodia" => ("kh", true),
+        "laos" => ("la", true),
+        "brunei" => ("bn", true),
+        "timor leste" | "east timor" => ("tl", true),
+        "mongolia" => ("mn", true),
+        "kazakhstan" => ("kz", true),
+        "uzbekistan" => ("uz", true),
+        "kyrgyzstan" => ("kg", true),
+        "tajikistan" => ("tj", true),
+        "turkmenistan" => ("tm", true),
+        "afghanistan" => ("af", true),
+        "iran" => ("ir", true),
+        "iraq" => ("iq", true),
+        "syria" => ("sy", true),
+        "lebanon" => ("lb", false),
+        "jordan" => ("jo", false),
+        "israel" => ("il", true),
+        "palestinian territory" | "occupied palestinian territory" => ("ps", true),
+        "palestine" => ("ps", false),
+        "saudi arabia" => ("sa", true),
+        "united arab emirates" => ("ae", true),
+        "qatar" => ("qa", true),
+        "bahrain" => ("bh", true),
+        "kuwait" => ("kw", true),
+        "oman" => ("om", false),
+        "yemen" => ("ye", true),
+        "georgia" => ("ge", false),
+        "armenia" => ("am", false),
+        "azerbaijan" => ("az", true),
+        // Africa
+        "egypt" => ("eg", false),
+        "morocco" => ("ma", true),
+        "algeria" => ("dz", true),
+        "tunisia" => ("tn", true),
+        "libya" => ("ly", true),
+        "western sahara" => ("eh", true),
+        "sudan" => ("sd", true),
+        "south sudan" => ("ss", true),
+        "ethiopia" => ("et", true),
+        "eritrea" => ("er", true),
+        "djibouti" => ("dj", true),
+        "somalia" => ("so", true),
+        "kenya" => ("ke", true),
+        "tanzania" => ("tz", true),
+        "uganda" => ("ug", true),
+        "rwanda" => ("rw", true),
+        "burundi" => ("bi", true),
+        "nigeria" => ("ng", true),
+        "ghana" => ("gh", true),
+        "ivory coast" | "cote d ivoire" => ("ci", true),
+        "senegal" => ("sn", true),
+        "gambia" | "the gambia" => ("gm", true),
+        "guinea bissau" => ("gw", true),
+        "guinea" => ("gn", false),
+        "sierra leone" => ("sl", true),
+        "liberia" => ("lr", false),
+        "burkina faso" => ("bf", true),
+        "mali" => ("ml", false),
+        "mauritania" => ("mr", true),
+        "niger" => ("ne", false),
+        "chad" => ("td", false),
+        "togo" => ("tg", false),
+        "benin" => ("bj", false),
+        "cameroon" => ("cm", true),
+        "central african republic" => ("cf", true),
+        "equatorial guinea" => ("gq", true),
+        "gabon" => ("ga", true),
+        "republic of the congo" | "congo republic" => ("cg", true),
+        "democratic republic of the congo" | "dr congo" | "drc" => ("cd", true),
+        "angola" => ("ao", true),
+        "zambia" => ("zm", true),
+        "zimbabwe" => ("zw", true),
+        "malawi" => ("mw", true),
+        "mozambique" => ("mz", true),
+        "madagascar" => ("mg", true),
+        "namibia" => ("na", true),
+        "botswana" => ("bw", true),
+        "south africa" => ("za", true),
+        "lesotho" => ("ls", true),
+        "eswatini" | "swaziland" => ("sz", true),
+        "cabo verde" | "cape verde" => ("cv", true),
+        "mauritius" => ("mu", true),
+        "reunion" => ("re", true),
+        "mayotte" => ("yt", true),
+        "comoros" => ("km", true),
+        "seychelles" => ("sc", true),
+        "sao tome and principe" => ("st", true),
+        // Oceania
+        "australia" => ("au", true),
+        "new zealand" => ("nz", true),
+        "papua new guinea" => ("pg", true),
+        "fiji" => ("fj", false),
+        "solomon islands" => ("sb", true),
+        "vanuatu" => ("vu", true),
+        "new caledonia" => ("nc", true),
+        "french polynesia" => ("pf", true),
+        "samoa" => ("ws", false),
+        "american samoa" => ("as", true),
+        "tonga" => ("to", false),
+        "kiribati" => ("ki", true),
+        "micronesia" => ("fm", true),
+        "marshall islands" => ("mh", true),
+        "palau" => ("pw", true),
+        "nauru" => ("nr", true),
+        "tuvalu" => ("tv", true),
+        "guam" => ("gu", true),
+        "northern mariana islands" => ("mp", true),
+        "cook islands" => ("ck", true),
+        "niue" => ("nu", true),
+        _ => return None,
+    };
+    Some((before, cc, unambiguous))
+}
+
 /// Strips an unambiguous trailing comma-separated country abbreviation (`", UK"`, `", US"`, `", USA"`, `", GB"`,
 /// `", AU"`, `", NZ"`, `", UAE"` and dotted variants) and returns the remaining query text together with its
 /// ISO-3166-1 alpha-2 country code. Only matches when non-empty alphanumeric text precedes the comma, so bare
@@ -5224,5 +5500,35 @@ mod tests {
         assert_eq!(uk_latin_to_translit("zaporizhzhia", UK).as_deref(), Some("zaporizhzhya"));
         assert_eq!(uk_latin_to_translit("shevchenka", UK), None);
         assert_eq!(uk_latin_to_translit("horodotska", EN), None);
+    }
+
+    #[test]
+    fn trailing_country_qualifier_safety() {
+        // Unambiguous full names & ISO codes
+        assert_eq!(trailing_country_qualifier("Berlin, Germany"), Some(("Berlin", "de", true)));
+        assert_eq!(trailing_country_qualifier("Zuidhrn, The Netherlands"), Some(("Zuidhrn", "nl", true)));
+        assert_eq!(trailing_country_qualifier("Maminigui, Ivory Coast"), Some(("Maminigui", "ci", true)));
+        assert_eq!(trailing_country_qualifier("London, UK"), Some(("London", "gb", true)));
+        assert_eq!(trailing_country_qualifier("Reykjavik, Iceland"), Some(("Reykjavik", "is", true)));
+        assert_eq!(trailing_country_qualifier("Skopje, North Macedonia"), Some(("Skopje", "mk", true)));
+        // Ambiguous names colliding with states or notable foreign cities must never be unambiguous
+        for (q, cc) in [
+            ("Atlanta, Georgia", "ge"),
+            ("123 Main St, Lebanon", "lb"),
+            ("Diez de Octubre, Cuba", "cu"),
+            ("Rua X, Montenegro", "me"),
+            ("Main St, Macedonia", "mk"),
+            ("Huntington Dr, San Marino", "sm"),
+            ("Carrera 14, Armenia", "am"),
+            ("Calle 1, Liberia", "lr"),
+        ] {
+            assert_eq!(trailing_country_qualifier(q).map(|(_, c, u)| (c, u)), Some((cc, false)), "{q}");
+        }
+        // Generic English word "Island" must never route to Iceland
+        assert_eq!(trailing_country_qualifier("Manhattan, Island"), None);
+        assert_eq!(trailing_country_qualifier("Staten, Island"), None);
+        // Bare country names or empty prefixes stay untouched
+        assert_eq!(trailing_country_qualifier("Germany"), None);
+        assert_eq!(trailing_country_qualifier(", Germany"), None);
     }
 }

@@ -8727,3 +8727,796 @@ fn house_numbers_as_the_map_writes_them() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave1_routing_ranking_and_reverse_guards() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-wave1-guards", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // --- world.idx with settlements for routing tests
+    let mut bw = Builder::new("world", 0);
+    for (id, name, cc, state, lon, lat, imp) in [
+        (1, "Atlanta", "us", "Georgia", -84.388, 33.749, 0.85),
+        (2, "Tbilisi", "ge", "", 44.827, 41.715, 0.80),
+        (3, "Lebanon", "us", "New Hampshire", -72.251, 43.642, 0.50),
+        (4, "Newark", "us", "Delaware", -75.749, 39.683, 0.55),
+        (5, "Montevideo", "uy", "", -56.164, -34.901, 0.82),
+        (6, "Pedro Domingo Murillo", "bo", "La Paz", -68.150, -16.500, 0.60),
+        (7, "Roma", "it", "Lazio", 12.496, 41.902, 0.90),
+        (8, "Zuidhorn", "nl", "Groningen", 6.403, 53.246, 0.45),
+        (9, "Berlin", "de", "Berlin", 13.405, 52.520, 0.92),
+    ] {
+        bw.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::Place,
+            names: vec![name.into()],
+            state: state.into(),
+            cc: cc.into(),
+            lon,
+            lat,
+            importance: imp,
+            key: "place".into(),
+            value: "city".into(),
+            atype: "city".into(),
+            ..Default::default()
+        });
+    }
+    bw.finish(&dir.join("world.idx"), "test").unwrap();
+
+    // --- us.idx: Atlanta (Georgia), Lebanon (123 Main St), Newark (123 Main St, DE), plus ranking pairs
+    let mut bus = Builder::new("us", text::country_langs("us"));
+    // R2-2 & R2-3 fixtures: Centennial Park (Georgia, US), Main Street 100 (Georgia, US), Main Street 10001 (Atlanta)
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 106,
+        kind: Kind::Poi,
+        names: vec!["Centennial Park".into()],
+        city: "Atlanta".into(),
+        state: "Georgia".into(),
+        cc: "us".into(),
+        lon: -84.393,
+        lat: 33.760,
+        importance: 0.50,
+        key: "leisure".into(),
+        value: "park".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 107,
+        kind: Kind::Street,
+        names: vec!["Main Street".into()],
+        postcode: "30303".into(),
+        city: "Atlanta".into(),
+        state: "Georgia".into(),
+        cc: "us".into(),
+        lon: -84.390,
+        lat: 33.751,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 108,
+        kind: Kind::House,
+        street: "Main Street".into(),
+        housenumber: "100".into(),
+        postcode: "30303".into(),
+        city: "Atlanta".into(),
+        state: "Georgia".into(),
+        cc: "us".into(),
+        lon: -84.390,
+        lat: 33.751,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 101,
+        kind: Kind::Place,
+        names: vec!["Atlanta".into()],
+        state: "Georgia".into(),
+        cc: "us".into(),
+        lon: -84.388,
+        lat: 33.749,
+        importance: 0.85,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 102,
+        kind: Kind::Street,
+        names: vec!["Main Street".into()],
+        city: "Lebanon".into(),
+        state: "New Hampshire".into(),
+        cc: "us".into(),
+        lon: -72.251,
+        lat: 43.642,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 103,
+        kind: Kind::House,
+        street: "Main Street".into(),
+        housenumber: "123".into(),
+        city: "Lebanon".into(),
+        state: "New Hampshire".into(),
+        cc: "us".into(),
+        lon: -72.251,
+        lat: 43.642,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 104,
+        kind: Kind::Street,
+        names: vec!["Main Street".into()],
+        city: "Newark".into(),
+        state: "Delaware".into(),
+        cc: "us".into(),
+        lon: -75.749,
+        lat: 39.683,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 105,
+        kind: Kind::House,
+        street: "Main Street".into(),
+        housenumber: "123".into(),
+        city: "Newark".into(),
+        state: "Delaware".into(),
+        cc: "us".into(),
+        lon: -75.749,
+        lat: 39.683,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Ranking regression checks: state > namesake city, borough > namesake city, landmark > namesake village
+    bus.add(&Place {
+        osm_type: b'R',
+        osm_id: 110,
+        kind: Kind::Place,
+        names: vec!["Wyoming".into()],
+        cc: "us".into(),
+        lon: -107.55,
+        lat: 43.00,
+        importance: 0.78,
+        key: "place".into(),
+        value: "state".into(),
+        atype: "state".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 111,
+        kind: Kind::Place,
+        names: vec!["Wyoming".into()],
+        state: "Michigan".into(),
+        cc: "us".into(),
+        lon: -85.70,
+        lat: 42.91,
+        importance: 0.45,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'R',
+        osm_id: 112,
+        kind: Kind::Place,
+        names: vec!["Manhattan".into()],
+        city: "New York".into(),
+        state: "New York".into(),
+        cc: "us".into(),
+        lon: -73.97,
+        lat: 40.78,
+        importance: 0.75,
+        key: "place".into(),
+        value: "borough".into(),
+        atype: "district".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 113,
+        kind: Kind::Place,
+        names: vec!["Manhattan".into()],
+        state: "Kansas".into(),
+        cc: "us".into(),
+        lon: -96.57,
+        lat: 39.18,
+        importance: 0.50,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 114,
+        kind: Kind::Poi,
+        names: vec!["Central Park".into()],
+        city: "New York".into(),
+        state: "New York".into(),
+        cc: "us".into(),
+        lon: -73.965,
+        lat: 40.782,
+        importance: 0.75,
+        key: "leisure".into(),
+        value: "park".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 115,
+        kind: Kind::Place,
+        names: vec!["Central Park".into()],
+        state: "Washington".into(),
+        cc: "us".into(),
+        lon: -123.70,
+        lat: 46.97,
+        importance: 0.35,
+        key: "place".into(),
+        value: "village".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bus.finish(&dir.join("us.idx"), "test").unwrap();
+
+    // --- ge.idx: Tbilisi + incidental café "Atlanta" (must NEVER beat Atlanta, Georgia US!)
+    let mut bge = Builder::new("ge", text::country_langs("ge"));
+    bge.add(&Place {
+        osm_type: b'N',
+        osm_id: 201,
+        kind: Kind::Place,
+        names: vec!["Tbilisi".into()],
+        cc: "ge".into(),
+        lon: 44.827,
+        lat: 41.715,
+        importance: 0.80,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bge.add(&Place {
+        osm_type: b'N',
+        osm_id: 202,
+        kind: Kind::Poi,
+        names: vec!["Atlanta".into()],
+        city: "Tbilisi".into(),
+        cc: "ge".into(),
+        lon: 44.828,
+        lat: 41.716,
+        importance: 0.25,
+        key: "amenity".into(),
+        value: "cafe".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    bge.add(&Place {
+        osm_type: b'W',
+        osm_id: 203,
+        kind: Kind::Poi,
+        names: vec!["Centennial Park".into()],
+        city: "Tbilisi".into(),
+        cc: "ge".into(),
+        lon: 44.829,
+        lat: 41.717,
+        importance: 0.30,
+        key: "leisure".into(),
+        value: "park".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    bge.add(&Place {
+        osm_type: b'W',
+        osm_id: 204,
+        kind: Kind::Street,
+        names: vec!["Main Street".into()],
+        city: "Tbilisi".into(),
+        cc: "ge".into(),
+        lon: 44.830,
+        lat: 41.718,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bge.add(&Place {
+        osm_type: b'N',
+        osm_id: 205,
+        kind: Kind::House,
+        street: "Main Street".into(),
+        housenumber: "100".into(),
+        city: "Tbilisi".into(),
+        cc: "ge".into(),
+        lon: 44.830,
+        lat: 41.718,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bge.finish(&dir.join("ge.idx"), "test").unwrap();
+
+    // --- lb.idx: bare "Main Street" without house 123 (must NEVER hijack "123 Main St, Lebanon"!)
+    let mut blb = Builder::new("lb", text::country_langs("lb"));
+    blb.add(&Place {
+        osm_type: b'W',
+        osm_id: 301,
+        kind: Kind::Street,
+        names: vec!["Main Street".into()],
+        city: "Beirut".into(),
+        cc: "lb".into(),
+        lon: 35.501,
+        lat: 33.893,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    blb.finish(&dir.join("lb.idx"), "test").unwrap();
+
+    // --- nl.idx: Zuidhorn (unambiguous trailing country qualifier + explain_hit parity)
+    let mut bnl = Builder::new("nl", text::country_langs("nl"));
+    bnl.add(&Place {
+        osm_type: b'N',
+        osm_id: 401,
+        kind: Kind::Place,
+        names: vec!["Zuidhorn".into()],
+        cc: "nl".into(),
+        lon: 6.403,
+        lat: 53.246,
+        importance: 0.45,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bnl.add(&Place {
+        osm_type: b'W',
+        osm_id: 402,
+        kind: Kind::Street,
+        names: vec!["Kerkstraat".into()],
+        city: "Zuidhorn".into(),
+        cc: "nl".into(),
+        lon: 6.404,
+        lat: 53.247,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bnl.finish(&dir.join("nl.idx"), "test").unwrap();
+
+    // --- bo.idx & uy.idx: "Pedro Domingo Murillo 6032, Montevideo"
+    let mut bbo = Builder::new("bo", text::country_langs("bo"));
+    bbo.add(&Place {
+        osm_type: b'W',
+        osm_id: 501,
+        kind: Kind::Street,
+        names: vec!["Pedro Domingo Murillo".into()],
+        city: "La Paz".into(),
+        cc: "bo".into(),
+        lon: -68.150,
+        lat: -16.500,
+        importance: 0.3,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bbo.finish(&dir.join("bo.idx"), "test").unwrap();
+
+    let mut buy = Builder::new("uy", text::country_langs("uy"));
+    buy.add(&Place {
+        osm_type: b'W',
+        osm_id: 601,
+        kind: Kind::Street,
+        names: vec!["Pedro Domingo Murillo".into()],
+        city: "Montevideo".into(),
+        cc: "uy".into(),
+        lon: -56.164,
+        lat: -34.901,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    buy.add(&Place {
+        osm_type: b'N',
+        osm_id: 602,
+        kind: Kind::House,
+        street: "Pedro Domingo Murillo".into(),
+        housenumber: "6032".into(),
+        city: "Montevideo".into(),
+        cc: "uy".into(),
+        lon: -56.164,
+        lat: -34.901,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    buy.finish(&dir.join("uy.idx"), "test").unwrap();
+
+    // --- it.idx: place-first "Roma, Via San Fili 31"
+    let mut bit = Builder::new("it", text::country_langs("it"));
+    bit.add(&Place {
+        osm_type: b'W',
+        osm_id: 701,
+        kind: Kind::Street,
+        names: vec!["Via San Fili".into()],
+        city: "Roma".into(),
+        cc: "it".into(),
+        lon: 12.496,
+        lat: 41.902,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bit.add(&Place {
+        osm_type: b'N',
+        osm_id: 702,
+        kind: Kind::House,
+        street: "Via San Fili".into(),
+        housenumber: "31".into(),
+        city: "Roma".into(),
+        cc: "it".into(),
+        lon: 12.496,
+        lat: 41.902,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bit.finish(&dir.join("it.idx"), "test").unwrap();
+
+    // --- de.idx: Bautzen town vs Landkreis Bautzen county + v4 reverse POI/house checks
+    let mut bde = Builder::new("de", text::country_langs("de"));
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 801,
+        kind: Kind::Place,
+        names: vec!["Bautzen".into()],
+        cc: "de".into(),
+        lon: 14.424,
+        lat: 51.181,
+        importance: 0.50,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'R',
+        osm_id: 802,
+        kind: Kind::Place,
+        names: vec!["Bautzen".into()],
+        cc: "de".into(),
+        lon: 14.425,
+        lat: 51.182,
+        importance: 0.55,
+        key: "boundary".into(),
+        value: "administrative".into(),
+        atype: "county".into(),
+        ..Default::default()
+    });
+    // v4 reverse: houseless POI at (10.00000, 50.00000), addressed POI "14" at 1.5m east, plain house "16" at 10m east
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 810,
+        kind: Kind::Street,
+        names: vec!["Lindenstraße".into()],
+        city: "Bamberg".into(),
+        cc: "de".into(),
+        lon: 10.00000,
+        lat: 50.00000,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 811,
+        kind: Kind::Poi,
+        names: vec!["Sparkasse ATM".into()],
+        city: "Bamberg".into(),
+        cc: "de".into(),
+        lon: 10.00000,
+        lat: 50.00000,
+        importance: 0.1,
+        key: "amenity".into(),
+        value: "atm".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    // Addressed POI indexed both as POI and as street house with same OSM id (Issue #90)
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 812,
+        kind: Kind::Poi,
+        names: vec!["Bäckerei Müller".into()],
+        street: "Lindenstraße".into(),
+        housenumber: "14".into(),
+        city: "Bamberg".into(),
+        cc: "de".into(),
+        lon: 10.00002,
+        lat: 50.00000,
+        importance: 0.1,
+        key: "shop".into(),
+        value: "bakery".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 812,
+        kind: Kind::House,
+        street: "Lindenstraße".into(),
+        housenumber: "14".into(),
+        city: "Bamberg".into(),
+        cc: "de".into(),
+        lon: 10.00002,
+        lat: 50.00000,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Second test site: houseless POI at 0m (10.01000, 50.00000) vs plain house "16" at ~10m east
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 820,
+        kind: Kind::Street,
+        names: vec!["Eichenweg".into()],
+        city: "Bamberg".into(),
+        cc: "de".into(),
+        lon: 10.01000,
+        lat: 50.00000,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 821,
+        kind: Kind::Poi,
+        names: vec!["Briefkasten".into()],
+        city: "Bamberg".into(),
+        cc: "de".into(),
+        lon: 10.01000,
+        lat: 50.00000,
+        importance: 0.1,
+        key: "amenity".into(),
+        value: "post_box".into(),
+        atype: "house".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 822,
+        kind: Kind::House,
+        street: "Eichenweg".into(),
+        housenumber: "16".into(),
+        city: "Bamberg".into(),
+        cc: "de".into(),
+        lon: 10.01014,
+        lat: 50.00000,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bde.finish(&dir.join("de.idx"), "test").unwrap();
+
+    // --- cz.idx: CZ orientation tie-breaker (same building vs different building across street)
+    let mut bcz = Builder::new("cz", text::country_langs("cz"));
+    bcz.add(&Place {
+        osm_type: b'W',
+        osm_id: 901,
+        kind: Kind::Street,
+        names: vec!["Hradec".into()],
+        city: "Hradec".into(),
+        cc: "cz".into(),
+        lon: 15.83000,
+        lat: 50.21000,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bcz.add(&Place {
+        osm_type: b'W',
+        osm_id: 902,
+        kind: Kind::Street,
+        names: vec!["Pospíšilova".into()],
+        city: "Hradec".into(),
+        cc: "cz".into(),
+        lon: 15.83000,
+        lat: 50.21000,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    // Same building: town-part "2810" and orientation "2810/58" at identical coords
+    bcz.add(&Place {
+        osm_type: b'N',
+        osm_id: 903,
+        kind: Kind::House,
+        street: "Hradec".into(),
+        housenumber: "2810".into(),
+        city: "Hradec".into(),
+        cc: "cz".into(),
+        lon: 15.83000,
+        lat: 50.21000,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bcz.add(&Place {
+        osm_type: b'N',
+        osm_id: 904,
+        kind: Kind::House,
+        street: "Pospíšilova".into(),
+        housenumber: "2810/58".into(),
+        city: "Hradec".into(),
+        cc: "cz".into(),
+        lon: 15.83000,
+        lat: 50.21000,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    // Different buildings ~10m apart on opposite sides of (15.84000, 50.21000): "3010" is closer (4m) than "3010/12" (5m)
+    bcz.add(&Place {
+        osm_type: b'N',
+        osm_id: 905,
+        kind: Kind::House,
+        street: "Hradec".into(),
+        housenumber: "3010".into(),
+        city: "Hradec".into(),
+        cc: "cz".into(),
+        lon: 15.83994,
+        lat: 50.21000,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bcz.add(&Place {
+        osm_type: b'N',
+        osm_id: 906,
+        kind: Kind::House,
+        street: "Pospíšilova".into(),
+        housenumber: "3010/12".into(),
+        city: "Hradec".into(),
+        cc: "cz".into(),
+        lon: 15.84007,
+        lat: 50.21000,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bcz.finish(&dir.join("cz.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let top_props = |q: &Query| -> serde_json::Value {
+        let hits = w.search(q);
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        v["features"][0]["properties"].clone()
+    };
+
+    // Finding #2 & R2-2: ambiguous country names must never hijack US states/cities/multi-word POIs/addresses
+    let p = top_props(&Query { q: "Atlanta, Georgia".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "Atlanta, Georgia must route to US: {p}");
+    assert_eq!(p["name"].as_str(), Some("Atlanta"));
+
+    let p = top_props(&Query { q: "Centennial Park, Georgia".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "Centennial Park, Georgia (US imp 0.5 > GE 0.3) must route to US: {p}");
+
+    let p = top_props(&Query { q: "100 Main Street, Georgia".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "100 Main Street, Georgia (equal imp) must route to US: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("100"));
+
+    let p = top_props(&Query { q: "Tbilisi, Georgia".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("GE"), "Tbilisi, Georgia must route to GE: {p}");
+
+    let p = top_props(&Query { q: "123 Main St, Lebanon".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "123 Main St, Lebanon must route to US: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("123"));
+
+    // R2-1: unambiguous trailing country qualifier keeps street-level fallback on unmapped house numbers
+    let p = top_props(&Query { q: "Kerkstraat 999, Zuidhorn, The Netherlands".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("NL"), "unmapped house on unambiguous NL qualifier must still return street: {p}");
+    assert_eq!(p["name"].as_str(), Some("Kerkstraat"));
+
+    // R2-3: `<street>, <postcode> <city>` without house number must not trigger extra guess() fanout
+    let (pc_hits, pc_asked) =
+        w.search_traced(&Query { q: "Main Street, 30303 Atlanta".into(), limit: 5, typos: true, ..Default::default() });
+    assert!(!pc_hits.is_empty());
+    let asked_ccs: Vec<&str> = pc_asked.iter().map(|&i| w.shards[i].meta.cc.as_str()).collect();
+    assert!(
+        asked_ccs.iter().all(|&cc| cc == "world" || cc == "us"),
+        "exact postcode+street match must not fan out to unrelated shards: {asked_ccs:?}"
+    );
+
+    // Unambiguous country qualifier + explain_hit parity (Finding #6)
+    let nl_q = Query { q: "Zuidhorn, The Netherlands".into(), limit: 5, typos: true, ..Default::default() };
+    let nl_hits = w.search(&nl_q);
+    assert!(!nl_hits.is_empty());
+    let dbg = tachyon::search::explain_hit(&w.shards[nl_hits[0].shard as usize], &nl_q, &nl_hits[0]);
+    assert_eq!(dbg.shard, "nl");
+    assert_eq!(dbg.words.len(), 1, "explain_hit must strip trailing country qualifier: {dbg:?}");
+    assert_eq!(dbg.words[0].word, "zuidhorn");
+
+    // Finding #4: trailing 2-letter US state code ("DE") and place-first queries ("Roma, Via San Fili 31")
+    let p = top_props(&Query { q: "123 Main St, Newark, DE".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "123 Main St, Newark, DE must not route to Germany: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("123"));
+
+    let p = top_props(&Query { q: "Roma, Via San Fili 31".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("IT"), "place-first Roma query must route to IT: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("31"));
+
+    // Finding #3: post-comma locality + missing-house fallback ("Pedro Domingo Murillo 6032, Montevideo")
+    let p = top_props(&Query { q: "Pedro Domingo Murillo 6032, Montevideo".into(), limit: 5, typos: true, ..Default::default() });
+    assert_eq!(p["countrycode"].as_str(), Some("UY"), "must route to Uruguay #6032: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("6032"));
+
+    // Finding #5: states, boroughs, landmarks outrank lower-importance namesake settlements; town beats county
+    for (q, want_type) in [("Wyoming", "state"), ("Manhattan", "district"), ("Central Park", "house"), ("Bautzen", "city")] {
+        let p = top_props(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        assert_eq!(p["type"].as_str(), Some(want_type), "{q}: {p}");
+    }
+
+    // Finding #1: v4 reverse `layer=house` keeps addressed POI (Issue #90) & demotes houseless POI
+    let house_flt = tachyon::world::Filter::parse(&[], &["house"]);
+    let rh1 = w.reverse_filtered(10.00000, 50.00000, 3, 1.0, Some(&house_flt));
+    let v1: serde_json::Value = serde_json::from_str(&w.photon_json(&rh1, "en")).unwrap();
+    let p1 = &v1["features"][0]["properties"];
+    assert_eq!(p1["name"].as_str(), Some("Bäckerei Müller"), "v4 addressed POI must win & keep name: {v1}");
+    assert_eq!(p1["housenumber"].as_str(), Some("14"), "{v1}");
+
+    let rh2 = w.reverse_filtered(10.01000, 50.00000, 3, 1.0, Some(&house_flt));
+    let v2: serde_json::Value = serde_json::from_str(&w.photon_json(&rh2, "en")).unwrap();
+    let p2 = &v2["features"][0]["properties"];
+    assert_eq!(p2["housenumber"].as_str(), Some("16"), "house within 25m must beat houseless POI under layer=house: {v2}");
+
+    // Default reverse (no layer=house) keeps nearest POI at 0m
+    let rh_def = w.reverse(10.01000, 50.00000, 3, 1.0);
+    let vd: serde_json::Value = serde_json::from_str(&w.photon_json(&rh_def, "en")).unwrap();
+    assert_eq!(vd["features"][0]["properties"]["name"].as_str(), Some("Briefkasten"), "{vd}");
+
+    // Finding #7: CZ orientation tie-breaker applies at same building, NOT across the street
+    let rcz1 = w.reverse_filtered(15.83000, 50.21000, 3, 1.0, Some(&house_flt));
+    let vcz1: serde_json::Value = serde_json::from_str(&w.photon_json(&rcz1, "en")).unwrap();
+    assert_eq!(vcz1["features"][0]["properties"]["housenumber"].as_str(), Some("2810/58"), "{vcz1}");
+
+    let rcz2 = w.reverse_filtered(15.84000, 50.21000, 3, 1.0, Some(&house_flt));
+    let vcz2: serde_json::Value = serde_json::from_str(&w.photon_json(&rcz2, "en")).unwrap();
+    assert_eq!(vcz2["features"][0]["properties"]["housenumber"].as_str(), Some("3010"), "different building must not be demoted: {vcz2}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
