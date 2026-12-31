@@ -2259,11 +2259,64 @@ impl Builder {
         drop(pc_map);
         let pc_ids = if pc_texts.is_empty() { Vec::new() } else { words.ids(&[(&pc_texts[..], &pc_hashes[..])]) };
         drop((pc_texts, pc_hashes));
+        // Selective synthetic house-number postings (`\x1e<norm_hn>`): index every normalized house number
+        // that appears on at most `HN_POST_MAX` entries in this shard (typically all numbers in small/medium
+        // countries and all >= ~50 or suffixed numbers like `19b`, `10a`, `1/14`, `746`, `5891` in mega shards).
+        // Zero binary format change (~1-2% disk size), O(1) Bloom-gated backward compatibility on older shards,
+        // and turns prefix/address house scans from O(5000 streets) into O(3 exact streets).
+        const HN_POST_MAX: u32 = 12_288;
+        let is_cz_sk = matches!(self.cc.as_str(), "cz" | "sk");
+        let mut hn_counts: HashMap<String, u32> = HashMap::new();
+        if self.cc != "world" {
+            let mut entry_hns: Vec<String> = Vec::new();
+            for d in &drafts {
+                if !d.nums.is_empty() {
+                    entry_hns.clear();
+                    for &(sid, _, _, _) in &d.nums {
+                        let raw = strs.get(sid);
+                        let norm = norm_num(raw);
+                        if !norm.is_empty() && norm.len() <= 16 {
+                            entry_hns.push(norm);
+                        }
+                        if is_cz_sk {
+                            if let Some((_, tail)) = raw.rsplit_once('/') {
+                                let tn = norm_num(tail);
+                                if !tn.is_empty() && tn.len() <= 16 {
+                                    entry_hns.push(tn);
+                                }
+                            }
+                        }
+                    }
+                    entry_hns.sort_unstable();
+                    entry_hns.dedup();
+                    for norm in entry_hns.drain(..) {
+                        *hn_counts.entry(norm).or_insert(0) += 1;
+                    }
+                } else if d.hnr != 0 {
+                    let norm = norm_num(strs.get(d.hnr));
+                    if !norm.is_empty() && norm.len() <= 16 {
+                        *hn_counts.entry(norm).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut hn_norms: Vec<String> = hn_counts.into_iter().filter(|&(_, c)| c > 0 && c <= HN_POST_MAX).map(|(k, _)| k).collect();
+        hn_norms.sort_unstable();
+        let mut hn_texts: Vec<String> = Vec::with_capacity(hn_norms.len());
+        let mut hn_hashes: Vec<u64> = Vec::with_capacity(hn_norms.len());
+        for norm in &hn_norms {
+            let key = format!("\x1e{norm}");
+            hn_hashes.push(word_hash(&key));
+            hn_texts.push(key);
+        }
+        let hn_ids = if hn_texts.is_empty() { Vec::new() } else { words.ids(&[(&hn_texts[..], &hn_hashes[..])]) };
+        drop((hn_texts, hn_hashes));
         // the dictionary sorted (words that begin alike are one range), numbers rewritten
         let (dict, final_id) = words.finish();
         let n_words = dict.len();
         let fin = |t: u32| final_id[(t & 7) as usize][(t >> 3) as usize];
         let pc_word_ids: Vec<u32> = pc_ids.into_iter().map(fin).collect();
+        let hn_word_map: HashMap<String, u32> = hn_norms.into_iter().zip(hn_ids.into_iter().map(fin)).collect();
         std::thread::scope(|sc| {
             let piece = tok.len().div_ceil(par).max(1 << 16);
             for part in tok.chunks_mut(piece) {
@@ -2286,9 +2339,11 @@ impl Builder {
         }
         drop((adm_parts, class_items, adm_ids, class_ids, final_id));
 
-        // ---- postings: an entry is listed under its names, its extras, its street's words, its kind, and its postcode
+        // ---- postings: an entry is listed under its names, its extras, its street's words, its kind, its postcode,
+        // and any selective house numbers (`\x1e<norm_hn>`) it carries.
         let mut post_at = vec![0u32; n_words + 1];
-        let each_word = |i: usize, f: &mut dyn FnMut(u32)| {
+        let mut hn_emit_seen: Vec<u32> = Vec::new();
+        let mut each_word = |i: usize, f: &mut dyn FnMut(u32)| {
             let entry_toks = &tok[tok_at[i] as usize..tok_at[i + 1] as usize];
             for &t in entry_toks {
                 f(t);
@@ -2301,6 +2356,43 @@ impl Builder {
             let pc = entry_pc_idx[i];
             if pc != NONE {
                 f(pc_word_ids[pc as usize]);
+            }
+            if !hn_word_map.is_empty() {
+                let d = &drafts[i];
+                if !d.nums.is_empty() {
+                    hn_emit_seen.clear();
+                    for &(sid, _, _, _) in &d.nums {
+                        let raw = strs.get(sid);
+                        let norm = norm_num(raw);
+                        if !norm.is_empty() && norm.len() <= 16 {
+                            if let Some(&wid) = hn_word_map.get(&norm) {
+                                hn_emit_seen.push(wid);
+                            }
+                        }
+                        if is_cz_sk {
+                            if let Some((_, tail)) = raw.rsplit_once('/') {
+                                let tn = norm_num(tail);
+                                if !tn.is_empty() && tn.len() <= 16 {
+                                    if let Some(&wid) = hn_word_map.get(&tn) {
+                                        hn_emit_seen.push(wid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    hn_emit_seen.sort_unstable();
+                    hn_emit_seen.dedup();
+                    for &wid in &hn_emit_seen {
+                        f(wid);
+                    }
+                } else if d.hnr != 0 {
+                    let norm = norm_num(strs.get(d.hnr));
+                    if !norm.is_empty() && norm.len() <= 16 {
+                        if let Some(&wid) = hn_word_map.get(&norm) {
+                            f(wid);
+                        }
+                    }
+                }
             }
         };
         for i in 0..n {
@@ -2317,7 +2409,7 @@ impl Builder {
                 fill[t as usize] += 1;
             });
         }
-        drop(fill);
+        drop((fill, hn_word_map));
         let list = |w: usize| &post[post_at[w] as usize..post_at[w + 1] as usize];
 
         // ---- strings in use, sorted
@@ -2487,27 +2579,28 @@ impl Builder {
                 let blocks = format::write_front_coded(&mut w, &dict)?;
                 w.end();
                 w.section_u32(Sec::DictBlocks, &blocks)?;
-                // (v4 revision 2: folded onto 32 bits, padded to a whole 8 bytes; synthetic `\x1f` postcode
-                // tokens get zero mask/pairs/len so fuzzy typo scans skip them in O(1))
+                // (v4 revision 2: folded onto 32 bits, padded to a whole 8 bytes; synthetic `\x1e`/`\x1f`
+                // house-number and postcode tokens get zero mask/pairs/len so fuzzy typo scans skip them in O(1))
                 if v4 && rev >= 2 {
                     let mut masks: Vec<u32> =
-                        dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { text::fold_mask(text::mask(d)) }).collect();
+                        dict.iter().map(|d| if d.starts_with(['\x1e', '\x1f']) { 0 } else { text::fold_mask(text::mask(d)) }).collect();
                     if masks.len() % 2 == 1 {
                         masks.push(0);
                     }
                     w.section_u32(Sec::DictMask, &masks)?;
                 } else {
-                    let masks: Vec<u64> = dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { text::mask(d) }).collect();
+                    let masks: Vec<u64> = dict.iter().map(|d| if d.starts_with(['\x1e', '\x1f']) { 0 } else { text::mask(d) }).collect();
                     w.section_u64(Sec::DictMask, &masks)?;
                 }
                 if opts.word_pairs {
-                    let pairs: Vec<u64> = dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { text::pairs(d) }).collect();
+                    let pairs: Vec<u64> = dict.iter().map(|d| if d.starts_with(['\x1e', '\x1f']) { 0 } else { text::pairs(d) }).collect();
                     w.section_u64(Sec::DictPairs, &pairs)?;
                     drop(pairs);
                 } else {
                     w.section_u64(Sec::DictPairs, &[])?;
                 }
-                let lens: Vec<u8> = dict.iter().map(|d| if d.starts_with('\x1f') { 0 } else { d.chars().count().min(255) as u8 }).collect();
+                let lens: Vec<u8> =
+                    dict.iter().map(|d| if d.starts_with(['\x1e', '\x1f']) { 0 } else { d.chars().count().min(255) as u8 }).collect();
                 w.section(Sec::DictLen, &lens)?;
                 Ok(w)
             }),
@@ -3041,7 +3134,7 @@ impl Builder {
                     let cut = |s: &str| s.char_indices().nth(k).map(|(i, _)| i).or((s.chars().count() == k).then_some(s.len()));
                     let mut i = 0;
                     while i < n_words {
-                        if dict[i].starts_with('\x1f') {
+                        if dict[i].starts_with(['\x1e', '\x1f']) {
                             i += 1;
                             continue;
                         }
@@ -3237,7 +3330,7 @@ impl Builder {
                     };
                     for wd in &dict {
                         set_word(0, wd.as_bytes());
-                        if !wd.starts_with('\x1f') {
+                        if !wd.starts_with(['\x1e', '\x1f']) {
                             if let Some(p3) = format::prefix3(wd) {
                                 set_word(1, p3.as_bytes());
                             }

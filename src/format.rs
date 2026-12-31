@@ -1490,6 +1490,12 @@ impl Shard {
         };
         // SAFETY: Shard files are immutable read-only index files; callers follow the documented shard threat model.
         let map = unsafe { Mmap::map(&f) }.map_err(|e| format!("{}: {e}", path.display()))?;
+        // Disable kernel blind 128 KiB speculative readahead on single-page random mmap faults right after
+        // mapping so neither startup (`Meta`/`Cover`) nor tight RAM caps (512M/1G) suffer 32x page-cache
+        // pollution; explicit batched `MADV_WILLNEED` prefetching still issues coalesced read-ahead up to
+        // 128 KiB where needed, and `Shard::warm` populates in 4 MiB chunks without splitting VMAs.
+        #[cfg(unix)]
+        let _ = map.advise(memmap2::Advice::Random);
         ident.2 = map.len() as u64;
         if map.len() < 16 || (&map[..8] != MAGIC && &map[..8] != MAGIC_V3 && &map[..8] != MAGIC_LEGACY) {
             return Err(format!("{}: not a shard of this version", path.display()));
@@ -1579,17 +1585,65 @@ impl Shard {
         let prefetch = PrefetchMap::new(map.len());
         let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident, class_tiers: std::sync::OnceLock::new(), prefetch };
         shard.validate_tables(path)?;
-        // Disable kernel blind 128 KiB speculative readahead on single-page random mmap faults so tight
-        // RAM caps (512M/1G) do not suffer 32x page-cache pollution; explicit batched `MADV_WILLNEED`
-        // prefetching still issues coalesced read-ahead up to 128 KiB where needed, and `Shard::warm`
-        // populates in 4 MiB chunks. Applied once per shard after validation (zero VMA splitting).
-        #[cfg(unix)]
-        let _ = shard.map.advise(memmap2::Advice::Random);
         Ok(shard)
     }
-    /// Verifies that every offset table in the shard is monotonic, within its data section, and matches `meta`
-    /// counts, so a truncated or malformed shard is rejected on open instead of panicking on queries.
+    /// O(1) structural validation run on `Shard::open`: checks every section length against `meta` counts
+    /// without paging in hundreds of megabytes of offset tables during cold start. Runtime accessors bounds-check
+    /// every offset on read; call `verify_tables` for an offline linear integrity scrub.
     fn validate_tables(&self, path: &Path) -> Result<(), String> {
+        let nw = self.n_words as usize;
+        let ne = self.n_ents as usize;
+        let pairs_len = cast::<u64>(self.s(Sec::DictPairs)).len();
+        let masks_len = match self.masks() {
+            Masks::Wide(m) => m.len(),
+            Masks::Folded(m) => m.len(),
+        };
+        if masks_len < nw || (pairs_len != 0 && pairs_len < nw) || self.s(Sec::DictLen).len() < nw {
+            return Err(format!("{}: word metadata sections shorter than meta.words ({nw})", path.display()));
+        }
+        let post_need = if nw > 0 { nw + 1 } else { 0 };
+        let post_len = cast::<u32>(self.s(Sec::PostOff)).len();
+        if post_len < post_need {
+            return Err(format!("{}: PostOff truncated ({post_len} < {post_need})", path.display()));
+        }
+        let n_strs = self.meta.strings as usize;
+        if cast::<u32>(self.s(Sec::DictBlocks)).len() > nw.div_ceil(FC_BLOCK) {
+            return Err(format!("{}: DictBlocks exceeds meta.words", path.display()));
+        }
+        if cast::<u32>(self.s(Sec::StrBlocks)).len() > n_strs.div_ceil(FC_BLOCK) {
+            return Err(format!("{}: StrBlocks exceeds meta.strings", path.display()));
+        }
+        let pfx_n = self.s(Sec::PfxKeys).len() / PFX_KEY;
+        let pfx_ids_len = cast::<u32>(self.s(Sec::PfxIds)).len();
+        if pfx_n.checked_mul(PFX_TOP).is_none_or(|need| pfx_ids_len < need) {
+            return Err(format!("{}: PfxIds shorter than PfxKeys", path.display()));
+        }
+        let n_grid = cast::<u32>(self.s(Sec::GridKeys)).len();
+        let grid_need = if n_grid > 0 { n_grid + 1 } else { 0 };
+        let grid_len = cast::<u32>(self.s(Sec::GridOff)).len();
+        if grid_len < grid_need {
+            return Err(format!("{}: GridOff truncated ({grid_len} < {grid_need})", path.display()));
+        }
+        if self.v4 {
+            let need = ne.div_ceil(HOT_BLOCK);
+            let hot_n = cast::<u64>(self.s(Sec::EntHotOff)).len();
+            let cold_n = cast::<u64>(self.s(Sec::EntColdOff)).len();
+            if hot_n != need || cold_n != need {
+                return Err(format!("{}: EntHotOff/EntColdOff length mismatch ({need})", path.display()));
+            }
+        } else {
+            let need = ne.div_ceil(ENT_BLOCK);
+            let ent_n = cast::<u64>(self.s(Sec::EntBlocks)).len();
+            if ent_n < need {
+                return Err(format!("{}: EntBlocks truncated ({ent_n} < {need})", path.display()));
+            }
+        }
+        Ok(())
+    }
+    /// Full offline linear integrity check: verifies that every offset table in the shard is monotonic, within
+    /// its data section, and matches `meta` counts.
+    pub fn verify_tables(&self, path: &Path) -> Result<(), String> {
+        self.validate_tables(path)?;
         let check_u32 = |name: &str, off_sec: Sec, data_sec: Sec, min_len: usize| -> Result<(), String> {
             let offs: &[u32] = cast(self.s(off_sec));
             let dlen = self.s(data_sec).len();
@@ -1610,32 +1664,12 @@ impl Shard {
         };
         let nw = self.n_words as usize;
         let ne = self.n_ents as usize;
-        let pairs_len = cast::<u64>(self.s(Sec::DictPairs)).len();
-        let masks_len = match self.masks() {
-            Masks::Wide(m) => m.len(),
-            Masks::Folded(m) => m.len(),
-        };
-        if masks_len < nw || (pairs_len != 0 && pairs_len < nw) || self.s(Sec::DictLen).len() < nw {
-            return Err(format!("{}: word metadata sections shorter than meta.words ({nw})", path.display()));
-        }
         check_u32("PostOff", Sec::PostOff, Sec::PostData, if nw > 0 { nw + 1 } else { 0 })?;
         check_u32("AdmOff", Sec::AdmOff, Sec::AdmData, 0)?;
         check_u32("AdmMemOff", Sec::AdmMemOff, Sec::AdmMem, 0)?;
         check_u32("ClsOff", Sec::ClsOff, Sec::ClsData, 0)?;
         check_u32("StrBlocks", Sec::StrBlocks, Sec::StrData, 0)?;
         check_u32("DictBlocks", Sec::DictBlocks, Sec::DictData, 0)?;
-        let n_strs = self.meta.strings as usize;
-        if cast::<u32>(self.s(Sec::DictBlocks)).len() > nw.div_ceil(FC_BLOCK) {
-            return Err(format!("{}: DictBlocks exceeds meta.words", path.display()));
-        }
-        if cast::<u32>(self.s(Sec::StrBlocks)).len() > n_strs.div_ceil(FC_BLOCK) {
-            return Err(format!("{}: StrBlocks exceeds meta.strings", path.display()));
-        }
-        let pfx_n = self.s(Sec::PfxKeys).len() / PFX_KEY;
-        let pfx_ids_len = cast::<u32>(self.s(Sec::PfxIds)).len();
-        if pfx_n.checked_mul(PFX_TOP).is_none_or(|need| pfx_ids_len < need) {
-            return Err(format!("{}: PfxIds shorter than PfxKeys", path.display()));
-        }
         let n_grid = cast::<u32>(self.s(Sec::GridKeys)).len();
         check_u32("GridOff", Sec::GridOff, Sec::GridData, if n_grid > 0 { n_grid + 1 } else { 0 })?;
         let check_u64 = |name: &str, off_sec: Sec, data_sec: Sec, need: usize, tail: u64| -> Result<(), String> {
@@ -1657,9 +1691,6 @@ impl Shard {
             let need = ne.div_ceil(HOT_BLOCK);
             check_u64("EntHotOff", Sec::EntHotOff, Sec::EntHot, need, 0)?;
             check_u64("EntColdOff", Sec::EntColdOff, Sec::EntCold, need, 0)?;
-            if cast::<u64>(self.s(Sec::EntHotOff)).len() != need || cast::<u64>(self.s(Sec::EntColdOff)).len() != need {
-                return Err(format!("{}: EntHotOff/EntColdOff length mismatch ({need})", path.display()));
-            }
             // (every block's rows lie inside the section, with eight more bytes for the last field's load)
             let hot_len = self.s(Sec::EntHot).len();
             for (blk, &at) in cast::<u64>(self.s(Sec::EntHotOff)).iter().take(need).enumerate() {
@@ -2205,11 +2236,9 @@ impl Shard {
         }
         let offs: &[u64] = cast(self.s(Sec::EntColdOff));
         let b = self.s(Sec::EntCold);
-        let Some(&cbase) = offs.get(e.id as usize / HOT_BLOCK) else { return };
-        let Some(mut p) = usize::try_from(cbase).ok().and_then(|c| c.checked_add(e.cold_rel as usize)) else { return };
-        if p >= b.len() {
-            return;
-        }
+        let Some(&cbase_u64) = offs.get(e.id as usize / HOT_BLOCK) else { return };
+        let Some(cbase) = usize::try_from(cbase_u64).ok().filter(|&c| c < b.len()) else { return };
+        let Some(mut p) = cbase.checked_add(e.cold_rel as usize).filter(|&p| p < b.len()) else { return };
         let flags = e.flags;
         e.name = get(b, &mut p) as u32;
         if e.has_pc {
@@ -2242,7 +2271,7 @@ impl Shard {
         if flags & F_NUM != 0 {
             // (a block with house numbers begins with where its first street's numbers and OSM ids are; its
             // streets count from there)
-            let mut h = offs[e.id as usize / HOT_BLOCK] as usize;
+            let mut h = cbase;
             let num_base = get(b, &mut h);
             let osm_base = get(b, &mut h);
             e.num_off = num_base.wrapping_add(get(b, &mut p));
@@ -2814,8 +2843,8 @@ impl<'a> HotView<'a> {
     /// A v4 entry's hot row and its words: found by position, every field one load, shift and mask.
     #[inline(always)]
     pub fn ent_hot(&self, id: u32, out_toks: Option<&mut [u32; 96]>) -> (Ent<'a>, usize) {
-        if id as usize >= self.n_ents {
-            return (
+        let empty = || {
+            (
                 Ent {
                     name: NONE,
                     adm: NONE,
@@ -2829,12 +2858,19 @@ impl<'a> HotView<'a> {
                     ..Default::default()
                 },
                 0,
-            );
+            )
+        };
+        if id as usize >= self.n_ents {
+            return empty();
         }
         let (blk, idx) = (id as usize / HOT_BLOCK, id as usize % HOT_BLOCK);
-        let base = self.offs[blk] as usize;
         let rows = self.n_ents.saturating_sub(blk * HOT_BLOCK).min(HOT_BLOCK);
         let l = &self.l;
+        let Some(&base_u64) = self.offs.get(blk) else { return empty() };
+        let Ok(base) = usize::try_from(base_u64) else { return empty() };
+        if !base.checked_add(l.rows_len(rows)).and_then(|end| end.checked_add(8)).is_some_and(|end| end <= self.data.len()) {
+            return empty();
+        }
         let blk_data = &self.data[base..];
         let row = idx * l.row;
         // (flags, importance, rank and the four counts are the first 56 bits at most: one load)
@@ -2923,17 +2959,18 @@ impl<'a> HotView<'a> {
             }
             let (nblk, idx) = (near_id as usize / HOT_BLOCK, near_id as usize % HOT_BLOCK);
             if (near_id as usize) < self.n_ents && nblk < self.offs.len() {
-                let base = self.offs[nblk] as usize;
-                let rows = self.n_ents.saturating_sub(nblk * HOT_BLOCK).min(HOT_BLOCK);
-                let at = base.saturating_add((idx * self.l.row) >> 3);
-                let words = base.saturating_add(self.l.rows_len(rows));
-                if at < self.data.len() {
-                    // SAFETY: `at < self.data.len()`, and `_mm_prefetch` is a non-faulting hint.
-                    unsafe { _mm_prefetch(self.data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
-                }
-                if words < self.data.len() {
-                    // SAFETY: `words < self.data.len()`, and `_mm_prefetch` is a non-faulting hint.
-                    unsafe { _mm_prefetch(self.data.as_ptr().add(words) as *const i8, _MM_HINT_T0) };
+                if let Ok(base) = usize::try_from(self.offs[nblk]) {
+                    let rows = self.n_ents.saturating_sub(nblk * HOT_BLOCK).min(HOT_BLOCK);
+                    let at = base.saturating_add((idx * self.l.row) >> 3);
+                    let words = base.saturating_add(self.l.rows_len(rows));
+                    if at < self.data.len() {
+                        // SAFETY: `at < self.data.len()`, and `_mm_prefetch` is a non-faulting hint.
+                        unsafe { _mm_prefetch(self.data.as_ptr().add(at) as *const i8, _MM_HINT_T0) };
+                    }
+                    if words < self.data.len() {
+                        // SAFETY: `words < self.data.len()`, and `_mm_prefetch` is a non-faulting hint.
+                        unsafe { _mm_prefetch(self.data.as_ptr().add(words) as *const i8, _MM_HINT_T0) };
+                    }
                 }
             }
         }

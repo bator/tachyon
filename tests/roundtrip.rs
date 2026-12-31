@@ -4434,7 +4434,17 @@ fn a_damaged_v4_layout_is_refused_or_read_as_nothing() {
     f[at + 6] = b'1';
     refused("rev-1", &f, "widths out of range");
 
-    // the block index of the street lines
+    // the block index of the street lines: open stays O(1) and runtime readers stay panic-free;
+    // `verify_tables` catches out-of-order and out-of-bounds offset tables explicitly.
+    let verify_refused = |name: &str, f: &[u8], why: &str| {
+        let (s, d) = open(name, f);
+        let s = s.unwrap_or_else(|e| panic!("{name}: open failed unexpectedly: {e}"));
+        match s.verify_tables(&d.join("at.idx")) {
+            Ok(_) => panic!("{name}: verify_tables succeeded"),
+            Err(e) => assert!(e.contains(why), "{name}: {e}"),
+        }
+        let _ = read_all(&format!("{name}-safe"), f);
+    };
     let (geom_off_dir, geom_off, geom_off_len) = section_of(&good, Sec::GeomOff);
     let (geom_dir, geom, geom_len) = section_of(&good, Sec::GeomData);
     assert!(geom_off_len >= 24);
@@ -4442,16 +4452,23 @@ fn a_damaged_v4_layout_is_refused_or_read_as_nothing() {
     let (a, b) = (word(&f, geom_off), word(&f, geom_off + 8));
     put_word(&mut f, geom_off, b);
     put_word(&mut f, geom_off + 8, a);
-    refused("geom-order", &f, "GeomOff blocks out of order");
+    verify_refused("geom-order", &f, "GeomOff blocks out of order");
     let mut f = good.clone();
     put_word(&mut f, geom_off + 8, b & !0xffff_ffff | (geom_len as u64 + 1));
-    refused("geom-bounds", &f, "GeomOff offset out of bounds");
+    verify_refused("geom-bounds", &f, "GeomOff offset out of bounds");
     let mut f = good.clone();
     put_word(&mut f, geom_off_dir + 16, geom_off_len as u64 - 4);
     refused("geom-cut-table", &f, "not aligned");
     let mut f = good.clone();
     put_word(&mut f, geom_dir + 16, geom_len as u64 / 2);
-    refused("geom-cut-data", &f, "GeomOff offset out of bounds");
+    verify_refused("geom-cut-data", &f, "GeomOff offset out of bounds");
+
+    // corrupt EntHotOff offset: verify_tables rejects, open + ent() reads safely without panicking
+    let (_, hot_off, hot_off_len) = section_of(&good, Sec::EntHotOff);
+    assert!(hot_off_len >= 8);
+    let mut f = good.clone();
+    put_word(&mut f, hot_off, u64::MAX - 3);
+    verify_refused("hot-bounds", &f, "EntHotOff offset out of bounds");
 
     // the head of the first block of street lines: a length past the section, then bytes of every kind
     let mut f = good.clone();
@@ -9829,6 +9846,713 @@ fn wave3_two_pass_exact_and_fallback_parity() {
     // 8. `limit == 0` never panics or loops in two-pass ask()
     let empty = w.search(&Query { q: "Lindenstraße 14, Springfield".into(), limit: 0, typos: true, ..Default::default() });
     assert!(empty.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave4_hn_postings_prefix_routing_and_audit_guards() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-wave4-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. World shard with international cities for postcode-typo & cityless-hn routing tests
+    let mut bw = Builder::new("world", 0);
+    for (id, name, cc, lon, lat) in [
+        (1, "Oslo", "no", 10.75, 59.91),
+        (2, "Kraków", "pl", 19.94, 50.06),
+        (3, "Tokyo", "jp", 139.69, 35.69),
+        (4, "Praha", "cz", 14.43, 50.08),
+        (5, "Milton", "nz", 169.97, -46.12),
+    ] {
+        bw.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::Place,
+            names: vec![name.into()],
+            cc: cc.into(),
+            lon,
+            lat,
+            importance: 0.85,
+            key: "place".into(),
+            value: "city".into(),
+            atype: "city".into(),
+            ..Default::default()
+        });
+    }
+    bw.finish(&dir.join("world.idx"), "test").unwrap();
+
+    // 2. DE shard: Berlin (city in state Berlin), non-adjacent duplicate norm_num ("1-21", "12-1", "121"),
+    //    postcode-mismatch typo test ("Stefansplatz 12, 8010" vs "Stephansplatz 12, 1010"), and Hotel class double-count
+    let mut bde = Builder::new("de", text::country_langs("de"));
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 10,
+        kind: Kind::Place,
+        names: vec!["Berlin".into()],
+        state: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.405,
+        lat: 52.520,
+        importance: 0.90,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 11,
+        kind: Kind::Street,
+        names: vec!["Musterstraße".into()],
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.40,
+        lat: 52.52,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    for (k, hn) in [(101, "1-21"), (102, "12-1"), (103, "121")] {
+        bde.add(&Place {
+            osm_type: b'N',
+            osm_id: k,
+            kind: Kind::House,
+            street: "Musterstraße".into(),
+            housenumber: hn.into(),
+            city: "Berlin".into(),
+            cc: "de".into(),
+            lon: 13.40 + (k as f64 - 100.0) * 0.001,
+            lat: 52.52,
+            key: "place".into(),
+            value: "house".into(),
+            ..Default::default()
+        });
+    }
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 12,
+        kind: Kind::Street,
+        names: vec!["Lindestraße".into()],
+        postcode: "80100".into(),
+        city: "München".into(),
+        cc: "de".into(),
+        lon: 11.58,
+        lat: 48.13,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 112,
+        kind: Kind::House,
+        street: "Lindestraße".into(),
+        housenumber: "12".into(),
+        postcode: "80100".into(),
+        city: "München".into(),
+        cc: "de".into(),
+        lon: 11.581,
+        lat: 48.131,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'W',
+        osm_id: 13,
+        kind: Kind::Street,
+        names: vec!["Lindenstraße".into()],
+        postcode: "10115".into(),
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.40,
+        lat: 52.52,
+        importance: 0.50,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 113,
+        kind: Kind::House,
+        street: "Lindenstraße".into(),
+        housenumber: "12".into(),
+        postcode: "10115".into(),
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.401,
+        lat: 52.521,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bde.add(&Place {
+        osm_type: b'N',
+        osm_id: 14,
+        kind: Kind::Poi,
+        names: vec!["Plaza".into()],
+        city: "Berlin".into(),
+        cc: "de".into(),
+        lon: 13.41,
+        lat: 52.52,
+        importance: 0.40,
+        key: "tourism".into(),
+        value: "hotel".into(),
+        ..Default::default()
+    });
+    bde.finish(&dir.join("de.idx"), "test").unwrap();
+
+    // 3. CZ shard: orientation dedup ("5", "100/5", "200/5")
+    let mut bcz = Builder::new("cz", text::country_langs("cz"));
+    bcz.add(&Place {
+        osm_type: b'W',
+        osm_id: 20,
+        kind: Kind::Street,
+        names: vec!["Hálova".into()],
+        city: "Praha".into(),
+        cc: "cz".into(),
+        lon: 14.43,
+        lat: 50.08,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    for (k, hn) in [(201, "5"), (202, "100/5"), (203, "200/5")] {
+        bcz.add(&Place {
+            osm_type: b'N',
+            osm_id: k,
+            kind: Kind::House,
+            street: "Hálova".into(),
+            housenumber: hn.into(),
+            city: "Praha".into(),
+            cc: "cz".into(),
+            lon: 14.43 + (k as f64 - 200.0) * 0.001,
+            lat: 50.08,
+            key: "place".into(),
+            value: "house".into(),
+            ..Default::default()
+        });
+    }
+    bcz.finish(&dir.join("cz.idx"), "test").unwrap();
+
+    // 4. FR shard: partial-name exact house ("72 Rue James" -> "Rue James Watt 72" beats houseless "Rue James")
+    let mut bfr = Builder::new("fr", text::country_langs("fr"));
+    bfr.add(&Place {
+        osm_type: b'W',
+        osm_id: 30,
+        kind: Kind::Street,
+        names: vec!["Rue James".into()],
+        city: "Paris".into(),
+        cc: "fr".into(),
+        lon: 2.35,
+        lat: 48.85,
+        importance: 0.45,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bfr.add(&Place {
+        osm_type: b'W',
+        osm_id: 31,
+        kind: Kind::Street,
+        names: vec!["Rue James Watt".into()],
+        city: "Lyon".into(),
+        cc: "fr".into(),
+        lon: 4.83,
+        lat: 45.76,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bfr.add(&Place {
+        osm_type: b'N',
+        osm_id: 301,
+        kind: Kind::House,
+        street: "Rue James Watt".into(),
+        housenumber: "72".into(),
+        city: "Lyon".into(),
+        cc: "fr".into(),
+        lon: 4.831,
+        lat: 45.761,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bfr.finish(&dir.join("fr.idx"), "test").unwrap();
+
+    // 5. IT shard: trailing whitespace stops prefix ("127 Via Monte " matches "Via Monte Bianco", NOT "Via Montebello")
+    let mut bit = Builder::new("it", text::country_langs("it"));
+    bit.add(&Place {
+        osm_type: b'W',
+        osm_id: 40,
+        kind: Kind::Street,
+        names: vec!["Via Montebello".into()],
+        city: "Roma".into(),
+        cc: "it".into(),
+        lon: 12.50,
+        lat: 41.90,
+        importance: 0.55,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bit.add(&Place {
+        osm_type: b'N',
+        osm_id: 401,
+        kind: Kind::House,
+        street: "Via Montebello".into(),
+        housenumber: "127".into(),
+        city: "Roma".into(),
+        cc: "it".into(),
+        lon: 12.501,
+        lat: 41.901,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bit.add(&Place {
+        osm_type: b'W',
+        osm_id: 41,
+        kind: Kind::Street,
+        names: vec!["Via Monte Bianco".into()],
+        city: "Milano".into(),
+        cc: "it".into(),
+        lon: 9.19,
+        lat: 45.46,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bit.add(&Place {
+        osm_type: b'N',
+        osm_id: 402,
+        kind: Kind::House,
+        street: "Via Monte Bianco".into(),
+        housenumber: "127".into(),
+        city: "Milano".into(),
+        cc: "it".into(),
+        lon: 9.191,
+        lat: 45.461,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bit.finish(&dir.join("it.idx"), "test").unwrap();
+
+    // 6. AR shard: token prefix double-counting ("800 Pasaje P" -> "Pasaje Pueyrredón 800", NOT plain "Pasaje 800")
+    let mut bar = Builder::new("ar", text::country_langs("ar"));
+    bar.add(&Place {
+        osm_type: b'W',
+        osm_id: 50,
+        kind: Kind::Street,
+        names: vec!["Pasaje".into()],
+        city: "Salta".into(),
+        cc: "ar".into(),
+        lon: -65.41,
+        lat: -24.78,
+        importance: 0.50,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bar.add(&Place {
+        osm_type: b'N',
+        osm_id: 501,
+        kind: Kind::House,
+        street: "Pasaje".into(),
+        housenumber: "800".into(),
+        city: "Salta".into(),
+        cc: "ar".into(),
+        lon: -65.411,
+        lat: -24.781,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bar.add(&Place {
+        osm_type: b'W',
+        osm_id: 51,
+        kind: Kind::Street,
+        names: vec!["Pasaje Pueyrredón".into()],
+        city: "Córdoba".into(),
+        cc: "ar".into(),
+        lon: -64.18,
+        lat: -31.42,
+        importance: 0.25,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bar.add(&Place {
+        osm_type: b'N',
+        osm_id: 502,
+        kind: Kind::House,
+        street: "Pasaje Pueyrredón".into(),
+        housenumber: "800".into(),
+        city: "Córdoba".into(),
+        cc: "ar".into(),
+        lon: -64.181,
+        lat: -31.421,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bar.finish(&dir.join("ar.idx"), "test").unwrap();
+
+    // 7. US + ES + SE + NZ + BS shards: bbox compliance on hn_guided_hits, polysemous "Grand",
+    //    postcode Pass-2 rescue ("1234 El Camino Real 94040"), trailing-space partial-name house ("1/14 Milton "),
+    //    and Bahamas 1-edit rescue + zero FP + limit=0
+    let mut bus = Builder::new("us", text::country_langs("us"));
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 60,
+        kind: Kind::Street,
+        names: vec!["Oak Street".into()],
+        city: "Los Angeles".into(),
+        cc: "us".into(),
+        lon: -118.24,
+        lat: 34.05,
+        importance: 0.60,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 601,
+        kind: Kind::House,
+        street: "Oak Street".into(),
+        housenumber: "100".into(),
+        city: "Los Angeles".into(),
+        cc: "us".into(),
+        lon: -118.241,
+        lat: 34.051,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 61,
+        kind: Kind::Street,
+        names: vec!["Oak Street".into()],
+        city: "Bangor".into(),
+        cc: "us".into(),
+        lon: -68.77,
+        lat: 44.80,
+        importance: 0.20,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 602,
+        kind: Kind::House,
+        street: "Oak Street".into(),
+        housenumber: "100".into(),
+        city: "Bangor".into(),
+        cc: "us".into(),
+        lon: -68.771,
+        lat: 44.801,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 62,
+        kind: Kind::Poi,
+        names: vec!["Grand Hotel".into()],
+        city: "New York".into(),
+        cc: "us".into(),
+        lon: -74.00,
+        lat: 40.71,
+        importance: 0.75,
+        key: "tourism".into(),
+        value: "hotel".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'W',
+        osm_id: 63,
+        kind: Kind::Street,
+        names: vec!["El Camino Real".into()],
+        postcode: "94040".into(),
+        city: "Mountain View".into(),
+        cc: "us".into(),
+        lon: -122.08,
+        lat: 37.39,
+        importance: 0.35,
+        key: "highway".into(),
+        value: "primary".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 603,
+        kind: Kind::House,
+        street: "El Camino Real".into(),
+        housenumber: "1234".into(),
+        postcode: "94040".into(),
+        city: "Mountain View".into(),
+        cc: "us".into(),
+        lon: -122.081,
+        lat: 37.391,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bus.add(&Place {
+        osm_type: b'N',
+        osm_id: 64,
+        kind: Kind::Place,
+        names: vec!["Springfield".into()],
+        state: "Illinois".into(),
+        cc: "us".into(),
+        lon: -89.65,
+        lat: 39.78,
+        importance: 0.70,
+        key: "place".into(),
+        value: "city".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bus.finish(&dir.join("us.idx"), "test").unwrap();
+
+    let mut bes = Builder::new("es", text::country_langs("es"));
+    bes.add(&Place {
+        osm_type: b'W',
+        osm_id: 70,
+        kind: Kind::Street,
+        names: vec!["El Camino Real".into()],
+        city: "Madrid".into(),
+        cc: "es".into(),
+        lon: -3.70,
+        lat: 40.41,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bes.finish(&dir.join("es.idx"), "test").unwrap();
+
+    let mut bse = Builder::new("se", text::country_langs("se"));
+    bse.add(&Place {
+        osm_type: b'N',
+        osm_id: 75,
+        kind: Kind::Poi,
+        names: vec!["Grand Hotel".into()],
+        city: "Malmö".into(),
+        cc: "se".into(),
+        lon: 13.00,
+        lat: 55.60,
+        importance: 0.30,
+        key: "tourism".into(),
+        value: "hotel".into(),
+        ..Default::default()
+    });
+    bse.finish(&dir.join("se.idx"), "test").unwrap();
+
+    let mut bnz = Builder::new("nz", text::country_langs("nz"));
+    bnz.add(&Place {
+        osm_type: b'W',
+        osm_id: 80,
+        kind: Kind::Street,
+        names: vec!["Milton Road".into()],
+        city: "Napier".into(),
+        cc: "nz".into(),
+        lon: 176.91,
+        lat: -39.49,
+        importance: 0.30,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    bnz.add(&Place {
+        osm_type: b'N',
+        osm_id: 801,
+        kind: Kind::House,
+        street: "Milton Road".into(),
+        housenumber: "1/14".into(),
+        city: "Napier".into(),
+        cc: "nz".into(),
+        lon: 176.911,
+        lat: -39.491,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    bnz.finish(&dir.join("nz.idx"), "test").unwrap();
+
+    let mut bbs = Builder::new("bs", text::country_langs("bs"));
+    bbs.add(&Place {
+        osm_type: b'N',
+        osm_id: 90,
+        kind: Kind::Place,
+        names: vec!["Spanish Wells".into()],
+        cc: "bs".into(),
+        lon: -76.76,
+        lat: 25.55,
+        importance: 0.55,
+        key: "place".into(),
+        value: "town".into(),
+        atype: "city".into(),
+        ..Default::default()
+    });
+    bbs.add(&Place {
+        osm_type: b'N',
+        osm_id: 91,
+        kind: Kind::Place,
+        names: vec!["North Eleuthera".into()],
+        cc: "bs".into(),
+        lon: -76.68,
+        lat: 25.47,
+        importance: 0.50,
+        key: "place".into(),
+        value: "district".into(),
+        atype: "district".into(),
+        ..Default::default()
+    });
+    bbs.finish(&dir.join("bs.idx"), "test").unwrap();
+
+    // Add 14 dummy shards so country count > REGIONAL_CAP (16) and parallel World::open_keeping (>= 8) triggers!
+    for k in 0..14u32 {
+        let cc = format!("z{k:02}");
+        let mut bx = Builder::new(&cc, 0);
+        bx.add(&Place {
+            osm_type: b'N',
+            osm_id: 2000 + k as u64,
+            kind: Kind::Place,
+            names: vec![format!("PadTown{k}")],
+            cc: cc.clone(),
+            lon: 30.0 + k as f64,
+            lat: 10.0,
+            importance: 0.10,
+            key: "place".into(),
+            value: "village".into(),
+            atype: "city".into(),
+            ..Default::default()
+        });
+        bx.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    // Verify Audit #1: zero duplicate entry IDs in `\x1e<norm_hn>` postings for non-adjacent norm collisions & CZ/SK
+    let sde = tachyon::format::Shard::open(&dir.join("de.idx")).unwrap();
+    sde.verify_tables(&dir.join("de.idx")).unwrap();
+    let wid121 = sde.dict().find("\x1e121").expect("de.idx must index \\x1e121");
+    let posts121: Vec<u32> = sde.postings(wid121).collect();
+    assert_eq!(posts121.len(), 1, "non-adjacent 1-21 / 12-1 / 121 must emit exactly 1 posting: {posts121:?}");
+
+    let scz = tachyon::format::Shard::open(&dir.join("cz.idx")).unwrap();
+    scz.verify_tables(&dir.join("cz.idx")).unwrap();
+    let wid5 = scz.dict().find("\x1e5").expect("cz.idx must index \\x1e5");
+    let posts5: Vec<u32> = scz.postings(wid5).collect();
+    assert_eq!(posts5.len(), 1, "CZ bare 5 + 100/5 + 200/5 must emit exactly 1 posting: {posts5:?}");
+
+    let w = World::open(&dir).unwrap();
+    let top_props = |q: Query| -> Option<serde_json::Value> {
+        let hits = w.search(&q);
+        if hits.is_empty() {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        Some(v["features"][0]["properties"].clone())
+    };
+    let q_plain = |s: &str| Query { q: s.into(), limit: 5, typos: true, ..Default::default() };
+
+    // Audit #2: cross-field "Berlin, Ber" still finds Berlin; "800 Pasaje P" rejects plain "Pasaje";
+    // "Hotel H" does not double-count class word "hotel" on POI named "Plaza"
+    let p = top_props(q_plain("Berlin, Ber")).expect("Berlin, Ber must not be dropped");
+    assert_eq!(p["name"].as_str(), Some("Berlin"), "{p}");
+
+    let p = top_props(q_plain("800 Pasaje P")).expect("800 Pasaje P must find Pasaje Pueyrredón");
+    assert_eq!(p["street"].as_str(), Some("Pasaje Pueyrredón"), "{p}");
+    assert_eq!(p["housenumber"].as_str(), Some("800"), "{p}");
+
+    let hotel_hits = w.search(&q_plain("Hotel H"));
+    let hotel_json = w.photon_json(&hotel_hits, "en");
+    assert!(!hotel_json.contains("\"Plaza\""), "Hotel H must not double-count class word hotel on Plaza: {hotel_json}");
+
+    // Partial-name exact house beats houseless street/town ("72 Rue James", "1/14 Milton ")
+    let p = top_props(q_plain("72 Rue James")).expect("72 Rue James");
+    assert_eq!(p["street"].as_str(), Some("Rue James Watt"), "{p}");
+    assert_eq!(p["housenumber"].as_str(), Some("72"), "{p}");
+
+    let p = top_props(q_plain("1/14 Milton ")).expect("1/14 Milton ");
+    assert_eq!(p["street"].as_str(), Some("Milton Road"), "{p}");
+    assert_eq!(p["housenumber"].as_str(), Some("1/14"), "{p}");
+
+    // Trailing whitespace stops prefix expansion ("127 Via Monte ")
+    let p = top_props(q_plain("127 Via Monte ")).expect("127 Via Monte ");
+    assert_eq!(p["street"].as_str(), Some("Via Monte Bianco"), "trailing space must stop prefix matching Montebello: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("127"), "{p}");
+
+    // Audit #6: bbox compliance with hn_guided_hits ("100 Oak Street" in Maine bbox)
+    let p = top_props(Query {
+        q: "100 Oak Street".into(),
+        bbox: Some([-71.0, 43.0, -67.0, 45.5]),
+        limit: 5,
+        typos: true,
+        ..Default::default()
+    })
+    .expect("100 Oak Street in Maine bbox must not be truncated by California hit");
+    assert_eq!(p["city"].as_str(), Some("Bangor"), "{p}");
+    assert_eq!(p["housenumber"].as_str(), Some("100"), "{p}");
+
+    // Audit #8: single-word Phase A fast path must not short-circuit on postcode-mismatched street
+    let w_de = World::open(&dir.join("de.idx")).unwrap();
+    let de_hits = w_de.search(&q_plain("10115 Lindestraße 12"));
+    let de_v: serde_json::Value = serde_json::from_str(&w_de.photon_json(&de_hits, "en")).unwrap();
+    assert_eq!(de_hits.len(), 2, "postcode mismatch must run typo scan and find both streets: {de_v}");
+    let p = &de_v["features"][0]["properties"];
+    assert_eq!(p["street"].as_str(), Some("Lindenstraße"), "postcode mismatch must fall through to typo scan: {p}");
+    assert_eq!(p["postcode"].as_str(), Some("10115"), "{p}");
+
+    // Audit #10: polysemous "Grand" must not lock out US; postcode must rescue US on "1234 El Camino Real 94040"
+    let p = top_props(q_plain("Grand Hotel")).expect("Grand Hotel");
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "polysemous Swedish street kind must not hide US Grand Hotel: {p}");
+
+    let p = top_props(q_plain("1234 El Camino Real 94040")).expect("1234 El Camino Real 94040");
+    assert_eq!(p["countrycode"].as_str(), Some("US"), "postcode Pass 2 must find US El Camino Real: {p}");
+    assert_eq!(p["housenumber"].as_str(), Some("1234"), "{p}");
+
+    // Audit #5: state abbreviation "Springfield, IL"
+    let p = top_props(q_plain("Springfield, IL")).expect("Springfield, IL");
+    assert_eq!(p["name"].as_str(), Some("Springfield"), "{p}");
+    assert_eq!(p["state"].as_str(), Some("Illinois"), "{p}");
+
+    // Audit #11: international postcode + city typo still gets world.idx typo tolerance
+    for (q, expected) in [("0150 Olso", "Oslo"), ("31-001 Krkow", "Kraków"), ("100-0001 Tkyo", "Tokyo"), ("110 00 Prha", "Praha")] {
+        let p = top_props(q_plain(q)).unwrap_or_else(|| panic!("{q} must resolve via world.idx typo"));
+        assert_eq!(p["name"].as_str(), Some(expected), "{q}: {p}");
+    }
+
+    // Audit #12: Bahamas 1-edit rescue, zero false positive on "North orth, Bahamas", no global fallthrough, limit=0
+    let p = top_props(q_plain("Spanish ells, Bahamas")).expect("Spanish ells, Bahamas must rescue Spanish Wells");
+    assert_eq!(p["name"].as_str(), Some("Spanish Wells"), "{p}");
+
+    assert!(w.search(&q_plain("North orth, Bahamas")).is_empty(), "North orth, Bahamas must NOT falsely rescue North Eleuthera");
+    let (miss_hits, miss_shards) = w.search_traced(&q_plain("Nonexistentxyz, Bahamas"));
+    assert!(miss_hits.is_empty());
+    assert_eq!(miss_shards.len(), 1, "unambiguous country miss must never fan out globally: {miss_shards:?}");
+    assert!(w.search(&Query { q: "Spanish ells, Bahamas".into(), limit: 0, typos: true, ..Default::default() }).is_empty());
+
+    // Audit R2 #1: raw/folded street-kind recognition for 4-digit leading house numbers & cityless prefixes
+    for yes in ["Avenue", "Street", "Road", "Boulevard", "Rua", "Rúa", "Avenida", "Straße", "Stradela", "Carrer", "Piazza"] {
+        assert!(text::is_street_kind_raw(yes), "is_street_kind_raw({yes:?}) must be true");
+    }
+    for no in ["St.", "st", "Grand", "Gate", "Park", "Place", "Zürich", "Oslo"] {
+        assert!(!text::is_street_kind_raw(no), "is_street_kind_raw({no:?}) must be false");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

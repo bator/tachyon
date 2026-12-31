@@ -3878,9 +3878,10 @@ const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "i
 /// Mexican streets that have a number for a name ("Avenida 65 BIS", "Privada 5").
 const MX_NUMBERED: &[&str] =
     &["avenida", "av", "calle", "c", "andador", "and", "privada", "priv", "cerrada", "cda", "retorno", "circuito", "calzada"];
-const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda"];
+const STREET_KIND_ES: &[&str] =
+    &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda", "carrer", "passeig", "rambla", "calzada", "bulevar"];
 const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
-const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
+const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda", "largo", "calcada", "rodovia"];
 const STREET_KIND_PL: &[&str] =
     &["ulica", "aleja", "aleje", "plac", "osiedle", "rynek", "bulwar", "skwer", "rondo", "droga", "szosa", "wybrzeze", "trakt", "pasaz"];
 const STREET_KIND_CS: &[&str] = &["ulice", "namesti", "trida", "nabrezi", "sidliste", "cesta", "alej", "sad", "sady", "pasaz"];
@@ -3907,7 +3908,8 @@ const STREET_KIND_KK: &[&str] = &["көшесі", "даңғылы", "орамы"
 const STREET_KIND_TR: &[&str] = &["caddesi", "cadde", "sokak", "sokagi", "bulvari", "bulvar", "meydani", "yolu"];
 const STREET_KIND_BG: &[&str] = &["улица", "булевард", "площад"];
 const STREET_KIND_YU: &[&str] = &["ulica", "bulevar", "trg", "cesta", "улица", "булевар"];
-const STREET_KIND_RO: &[&str] = &["strada", "bulevardul", "soseaua", "calea", "aleea", "piata", "intrarea", "splaiul", "drumul", "pasajul"];
+const STREET_KIND_RO: &[&str] =
+    &["strada", "stradela", "bulevardul", "soseaua", "calea", "aleea", "piata", "intrarea", "splaiul", "drumul", "pasajul"];
 const STREET_KIND_HU: &[&str] = &["utca", "ut", "ter", "korut", "rakpart", "sugarut", "setany", "koz", "sor", "fasor", "dulo"];
 const STREET_KIND_EL: &[&str] = &["οδοσ", "λεωφοροσ", "πλατεια", "παροδοσ", "παραλια", "ακτη", "leoforos", "odos"];
 const STREET_KIND_SV: &[&str] = &["gatan", "vagen", "platsen", "torget", "grand", "allen", "stigen", "esplanaden"];
@@ -3992,6 +3994,70 @@ pub fn is_street_kind(w: &str, mut langs: u64) -> bool {
         }
     }
     false
+}
+
+/// Whether a raw (uncanonicalized) word `w` is an unambiguous >= 3-char street-kind token across any supported
+/// language (`"Avenue"`, `"Street"`, `"Road"`, `"Boulevard"`, `"Rua"`, `"Avenida"`, `"Straße"`, `"Strada"`,
+/// `"Stradela"`, `"Carrer"`, `"Calle"`, `"Rue"`, `"Piazza"`, ...), folding diacritics and excluding short or
+/// polysemous words (`"St."`, `"Grand"`, `"Gate"`, `"Ring"`, `"Way"`, `"Close"`, `"Place"`, `"Park"`, `"Court"`).
+pub fn is_street_kind_raw(w: &str) -> bool {
+    let f = fold(w);
+    if f.len() < 3 || is_polysemous_street_kind(&f) {
+        return false;
+    }
+    is_street_kind(&f, ALL_LANGS) || words(&f, EN | FR | ES | PT | IT).iter().any(|cw| is_street_kind(cw, ALL_LANGS))
+}
+
+/// Polysemous street-kind words that frequently appear in non-street names or cross-language landmarks
+/// (`"Grand Hotel"`, `"Golden Gate"`, `"100 Rockefeller Plaza"`, `"10 Promenade des Anglais"`).
+pub fn is_polysemous_street_kind(w: &str) -> bool {
+    matches!(
+        w,
+        "grand"
+            | "gate"
+            | "ring"
+            | "way"
+            | "close"
+            | "ter"
+            | "sor"
+            | "pad"
+            | "tee"
+            | "tie"
+            | "sti"
+            | "gang"
+            | "plaza"
+            | "promenade"
+            | "place"
+            | "court"
+            | "park"
+            | "drive"
+            | "row"
+            | "walk"
+            | "hill"
+            | "green"
+            | "field"
+            | "view"
+            | "lane"
+            | "cross"
+            | "pass"
+            | "point"
+            | "loop"
+            | "oval"
+            | "link"
+            | "rise"
+            | "run"
+            | "turn"
+            | "end"
+            | "berg"
+            | "hof"
+            | "feld"
+            | "bach"
+            | "tal"
+            | "wald"
+            | "see"
+            | "markt"
+            | "dom"
+    )
 }
 
 /// Administrative settlement/municipality type qualifiers that official address registers often append after a
