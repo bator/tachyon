@@ -82,6 +82,20 @@ impl Hit {
     }
 }
 
+/// Internal per-hit scoring metadata carried within `search.rs` so `search_shard`'s stored-number pass
+/// preserves `run()`'s eligibility, typo damping, exactness, and postcode-conflict invariants without
+/// altering `pub struct Hit`.
+const HF_ALLOW_STORED: u8 = 1 << 0;
+const HF_TYPO_DAMP: u8 = 1 << 1;
+const HF_EXACT_HOUSE: u8 = 1 << 2;
+const HF_PC_MISMATCH: u8 = 1 << 3;
+
+#[derive(Clone, Copy)]
+struct RankedHit {
+    hit: Hit,
+    flags: u8,
+}
+
 // the dictionary words of this query, by word number: how well each query word means it
 struct Marks {
     key: Vec<u32>,
@@ -296,8 +310,8 @@ struct Scratch {
     set: IdSet,
     cands: Vec<u32>,
     near: Vec<u32>,
-    /// (hit, name, kind, class tier)
-    hits: Vec<(Hit, u32, u8, i8)>,
+    /// (ranked hit, name, kind, class tier)
+    hits: Vec<(RankedHit, u32, u8, i8)>,
     postcodes: PostcodeMap,
     class_ok: Vec<u8>,
     cls_cache: ClsCache,
@@ -1081,18 +1095,19 @@ fn split_compound_words<'a>(
     Some((out, mask))
 }
 
-fn merge_split_hits(base: &mut Vec<Hit>, extra: Vec<Hit>, limit: usize) {
+fn merge_split_hits(base: &mut Vec<RankedHit>, extra: Vec<RankedHit>, limit: usize) {
     for mut h in extra {
-        h.score -= 0.02;
-        if let Some(ex) = base.iter_mut().find(|x| x.ent == h.ent && x.num == h.num) {
-            if h.score > ex.score {
-                ex.score = h.score;
+        h.hit.score -= 0.02;
+        if let Some(ex) = base.iter_mut().find(|x| x.hit.ent == h.hit.ent && x.hit.num == h.hit.num) {
+            if h.hit.score > ex.hit.score {
+                ex.hit.score = h.hit.score;
+                ex.flags = h.flags;
             }
         } else {
             base.push(h);
         }
     }
-    base.sort_by(|a, b| b.score.total_cmp(&a.score));
+    base.sort_by(|a, b| b.hit.score.total_cmp(&a.hit.score));
     base.truncate(limit);
 }
 
@@ -1100,11 +1115,11 @@ fn merge_split_hits(base: &mut Vec<Hit>, extra: Vec<Hit>, limit: usize) {
 /// e.g. `"Maria Theresienstraße"`) is a splittable compound whose stem exists in `s`, and either the top hit is
 /// weak (`score < 4.0`) or only a single rare street matched (`hits.len() == 1 && post_bytes < 64`). Normal
 /// `<street> <city>` queries have their compound at `words[0]` and return `false` without touching the dictionary.
-fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[Hit], langs: u64) -> bool {
+fn should_merge_full_split(s: &Shard, words: &[&str], hits: &[RankedHit], langs: u64) -> bool {
     if hits.len() > 2 || langs & (text::DE | text::NL) == 0 || words.len() < 2 {
         return false;
     }
-    let weak = hits.first().is_none_or(|h| h.score < 4.0);
+    let weak = hits.first().is_none_or(|h| h.hit.score < 4.0);
     if !weak && hits.len() > 1 {
         return false;
     }
@@ -1205,54 +1220,76 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
 const STORED_LIMIT: usize = 48;
 
 /// A shard's answer. When it has no house of that number, the numbers of the streets it found are compared with the
-/// query as the map writes them ("Edif 17", "SK49").
+/// query as the map writes them ("Edif 17", "SK49"), respecting `p.filter`, `p.bbox`, street eligibility, typo damping,
+/// and postcode conflicts.
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
-    let mut out = search_shard_read(s, shard, p, memo);
-    let Some(first) = out.0.first() else { return out };
-    if !p.q.contains(|c: char| c.is_numeric()) {
-        return out;
-    }
-    let read = parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q));
-    let exact = |h: &Hit| {
-        let e = s.ent(h.ent);
-        if e.kind == 1 && h.num != NONE {
-            return s.num(&e, h.num).is_some_and(|(n, ..)| read.nums.iter().any(|q| eq_norm_num(&n, &q.0)));
-        }
-        h.interp != 0 || e.hnr != NONE
+    let strip = |(hits, full, kind_full): (Vec<RankedHit>, bool, bool)| -> (Vec<Hit>, bool, bool) {
+        (hits.into_iter().map(|r| r.hit).collect(), full, kind_full)
     };
-    if exact(first) {
-        return out;
+    let mut out = search_shard_read(s, shard, p, memo);
+    let Some(first) = out.0.first() else { return strip(out) };
+    if (first.flags & HF_EXACT_HOUSE) != 0
+        || !p.q.contains(|c: char| c.is_numeric())
+        || p.filter.as_deref().is_some_and(|f| !f.allows_house_number())
+    {
+        return strip(out);
     }
+    let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
+    let read = parse_of(&p.q, mode);
+    let han = mode == text::PostcodeMode::Han;
+    let asia = matches!(mode, text::PostcodeMode::Asia | text::PostcodeMode::Caribbean | text::PostcodeMode::Central);
+    let query_pcs: Vec<Vec<char>> = read
+        .nums
+        .iter()
+        .filter_map(|(q, digits)| {
+            let is_brunei_pc =
+                q.len() == 6 && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic) && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
+            let lettered_house = (asia || han) && !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc);
+            let is_country_pc =
+                *digits == 0 && !lettered_house && !text::is_house_number_in(q, &s.meta.cc) && !(s.meta.cc == "mx" && text::is_mx_sn(q));
+            is_country_pc.then(|| crate::build::num_chars(q).collect())
+        })
+        .collect();
     let typed = crate::stored::Typed::new(&p.q);
-    let improve = |hits: &mut Vec<Hit>| {
+    let improve = |hits: &mut Vec<RankedHit>, skip_ents: &[u32]| {
         let mut any = false;
-        for h in hits.iter_mut().filter(|h| h.interp == 0) {
-            let e = s.ent(h.ent);
-            let Some((num, x, y, len)) = typed.house(s, &e) else { continue };
-            if h.num != NONE && s.num(&e, h.num).is_some_and(|(n, ..)| norm_num(&n).chars().count() >= len) {
+        for r in hits.iter_mut().take(STORED_LIMIT) {
+            if r.hit.interp != 0
+                || (r.flags & HF_ALLOW_STORED) == 0
+                || (r.flags & (HF_EXACT_HOUSE | HF_PC_MISMATCH)) != 0
+                || skip_ents.contains(&r.hit.ent)
+            {
                 continue;
             }
-            // (a house that only begins with the number has 0.8 of the 1.2 already)
-            h.score += if h.num == NONE { 1.2 } else { 0.4 };
-            (h.num, h.x, h.y) = (num, x, y);
+            let e = s.ent(r.hit.ent);
+            let Some((num, x, y, len)) = typed.house(s, &e, p.bbox, &query_pcs) else { continue };
+            if r.hit.num != NONE && s.num(&e, r.hit.num).is_some_and(|(n, ..)| crate::build::num_chars(&n).count() >= len) {
+                continue;
+            }
+            // (a house that only begins with the number has 0.8 of the 1.2 already; damp on typo streets)
+            let raw = if r.hit.num == NONE { 1.2 } else { 0.4 };
+            r.hit.score += if (r.flags & HF_TYPO_DAMP) != 0 { raw * 0.4 } else { raw };
+            (r.hit.num, r.hit.x, r.hit.y) = (num, x, y);
+            r.flags |= HF_EXACT_HOUSE;
             any = true;
         }
         if any {
-            hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            hits.sort_by(|a, b| b.hit.score.total_cmp(&a.hit.score));
         }
         any
     };
-    if !improve(&mut out.0) && typed.has_label() && out.0.len() >= p.limit && p.limit < STORED_LIMIT {
+    if !improve(&mut out.0, &[]) && typed.has_label() && out.0.len() >= p.limit && p.limit < STORED_LIMIT {
+        let checked_ents: Vec<u32> = out.0.iter().map(|r| r.hit.ent).collect();
         let mut more = search_shard_read(s, shard, &Query { limit: STORED_LIMIT, ..p.clone() }, memo);
-        if improve(&mut more.0) {
+        if improve(&mut more.0, &checked_ents) {
             more.0.truncate(p.limit);
-            return more;
+            return strip(more);
         }
     }
-    out
+    strip(out)
 }
 
-fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
+fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<RankedHit>, bool, bool) {
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     let out = search_shard_as(s, shard, p, memo, mode);
     use text::PostcodeMode as Mode;
@@ -1261,7 +1298,7 @@ fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (
     }
     // "Building 38, Tegal" and "No.1 Basic Education Primary School" are names of objects. When the number read as
     // a house is on no street, the query is read by the rules of every country too, and the better answer counts.
-    let house = |h: &Hit| h.is_street_house() || (s.ent(h.ent).kind == 2 && s.ent(h.ent).hnr != NONE);
+    let house = |r: &RankedHit| r.hit.is_street_house() || (s.ent(r.hit.ent).kind == 2 && s.ent(r.hit.ent).hnr != NONE);
     if out.0.first().is_some_and(house) {
         return out;
     }
@@ -1286,7 +1323,7 @@ fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (
     if matches!(mode, Mode::Caribbean | Mode::Central) && !plain.0.is_empty() && (as_word || label()) {
         return plain;
     }
-    let score = |r: &[Hit]| r.first().map_or(f32::NEG_INFINITY, |h| h.score);
+    let score = |r: &[RankedHit]| r.first().map_or(f32::NEG_INFINITY, |h| h.hit.score);
     if plain.1 && !plain.0.is_empty() && (as_word || score(&plain.0) > score(&out.0)) {
         plain
     } else {
@@ -1295,7 +1332,7 @@ fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (
 }
 
 /// A shard's answer when the house numbers and postcodes of the query are read by the rules of `mode`.
-fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: text::PostcodeMode) -> (Vec<Hit>, bool, bool) {
+fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: text::PostcodeMode) -> (Vec<RankedHit>, bool, bool) {
     let langs = s.effective_langs();
     let all = words_of(&p.q, langs);
     if all.is_empty() || s.n_ents == 0 {
@@ -1360,13 +1397,13 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
         if words.len() >= 2 && p.typos {
             let (mut hits, full, kind_full) =
                 run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
-            let is_unfound_pc_house = |hs: &[Hit]| {
+            let is_unfound_pc_house = |hs: &[RankedHit]| {
                 nums.len() >= 2
                     && hs.first().is_some_and(|h| {
-                        if h.is_street_house() {
+                        if h.hit.is_street_house() {
                             return false;
                         }
-                        let e = s.ent(h.ent);
+                        let e = s.ent(h.hit.ent);
                         e.kind != 2 || e.hnr == NONE
                     })
             };
@@ -1487,7 +1524,7 @@ fn without_words(
     last_text: bool,
     sc: &mut Scratch,
     memo: Option<&Memo>,
-) -> Vec<Hit> {
+) -> Vec<RankedHit> {
     let n = words.len();
     if n > MAX_LEFT_OUT_WORDS {
         return Vec::new();
@@ -1514,7 +1551,7 @@ fn without_words(
         if out == 0 || 2 * out > n || extra > known.len() {
             continue;
         }
-        let mut found: Vec<Hit> = Vec::new();
+        let mut found: Vec<RankedHit> = Vec::new();
         // each set of `extra` known words, the first ones first: a name before the address is the likeliest
         let mut pick: Vec<usize> = (0..extra).collect();
         loop {
@@ -1537,7 +1574,7 @@ fn without_words(
             scored += sc.cands.len();
             if !hits.is_empty() {
                 let penalised = hits.into_iter().map(|mut h| {
-                    h.score -= LEFT_OUT_PENALTY * out as f32;
+                    h.hit.score -= LEFT_OUT_PENALTY * out as f32;
                     h
                 });
                 merge_split_hits(&mut found, penalised.collect(), p.limit);
@@ -1578,7 +1615,7 @@ fn without_comma_segments(
     orig_nums: &[(String, usize)],
     sc: &mut Scratch,
     memo: Option<&Memo>,
-) -> Vec<Hit> {
+) -> Vec<RankedHit> {
     let segs: Vec<&str> = p.q.split(',').map(str::trim).filter(|seg| !seg.is_empty()).collect();
     let n = segs.len();
     if !(3..=10).contains(&n) {
@@ -1771,17 +1808,17 @@ fn without_comma_segments(
         let sub_nums: Vec<(String, usize)> = parsed.nums.into_iter().take(32).collect();
         let (mut found, _, _) = run(s, shard, p, mode, &sw, &sub_nums, smask, true, false, false, Some(0), sc, memo);
         found.retain(|h| {
-            if h.is_street_house() {
+            if h.hit.is_street_house() {
                 return true;
             }
-            let e = s.ent(h.ent);
+            let e = s.ent(h.hit.ent);
             e.kind == 1 || (e.kind == 2 && e.hnr != NONE)
         });
         if !found.is_empty() {
             let dropped = (n as u32).saturating_sub(mask.count_ones());
             let pen = (0.5 * dropped as f32).min(1.5);
             for h in &mut found {
-                h.score -= pen;
+                h.hit.score -= pen;
             }
             return found;
         }
@@ -1855,7 +1892,7 @@ fn run(
     partial: Option<usize>,
     sc: &mut Scratch,
     memo: Option<&Memo>,
-) -> (Vec<Hit>, bool, bool) {
+) -> (Vec<RankedHit>, bool, bool) {
     let flt = p.filter.as_deref().filter(|f| !f.is_empty());
     if let Some(f) = flt.filter(|f| f.country.is_some()) {
         if !s.meta.cc.is_empty() && s.meta.cc != "world" && !f.matches_country(&s.meta.cc) {
@@ -3242,6 +3279,7 @@ fn run(
         if state_abbr_mask & adm_all_exact != 0 {
             score += 0.2;
         }
+        let mut pc_mismatch = false;
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
@@ -3274,6 +3312,7 @@ fn run(
                     score += 0.6;
                     in_area = true;
                 } else {
+                    pc_mismatch = true;
                     score -= 1.5;
                 }
                 continue;
@@ -3526,6 +3565,7 @@ fn run(
                         let same_region = postcode.len() >= 2 && postcode.as_bytes()[..2] == q.as_bytes()[..2];
                         in_area |= same_region;
                         same_region_mismatch |= same_region;
+                        pc_mismatch = true;
                         score -= if same_region { 0.8 } else { 1.5 };
                         continue;
                     }
@@ -3685,11 +3725,36 @@ fn run(
         }
         // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
         let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
-        hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind, tier));
+        let mut hflags = 0u8;
+        let full_exact_name = (covered & all_words) == all_words && (exact & all_words) == all_words;
+        let allow_stored = e.kind == 1
+            && e.nnum > 0
+            && !only_street_kind
+            && !swapped_street
+            && ((unmatched_non_kind == 0 && partial.is_none())
+                || (cov >= 0.99 && (full_exact_name || (exact_name_mask & !kind_mask) != 0 || num_named != 0)));
+        if allow_stored {
+            hflags |= HF_ALLOW_STORED;
+        }
+        if street_typo {
+            hflags |= HF_TYPO_DAMP;
+        }
+        if exact_house || interp != 0 || matched_poi_hnr {
+            hflags |= HF_EXACT_HOUSE;
+        }
+        if pc_mismatch && !exact_pc {
+            hflags |= HF_PC_MISMATCH;
+        }
+        hits.push((RankedHit { hit: Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, flags: hflags }, hit_name, e.kind, tier));
         // (its other places in the list only when they are not next to it)
         let apart = |x: i32, y: i32| metres(hx as f64 / UNIT, hy as f64 / UNIT, x as f64 / UNIT, y as f64 / UNIT) >= 400.0;
         for &(num, x, y) in places.iter().filter(|p| num != NONE && apart(p.1, p.2)) {
-            hits.push((Hit { shard, ent: id, num, interp, score: score - 0.001, x, y }, hit_name, e.kind, tier));
+            hits.push((
+                RankedHit { hit: Hit { shard, ent: id, num, interp, score: score - 0.001, x, y }, flags: hflags },
+                hit_name,
+                e.kind,
+                tier,
+            ));
         }
     }
     stage::add(Stage::Score, t2);
@@ -3710,8 +3775,13 @@ fn run(
     }
     // Top-k selection avoids O(N log N) full sort when hundreds/thousands of candidates survive scoring.
     // Ties: tier, then importance (entry order), then house number.
-    let cmp_hit = |a: &(Hit, u32, u8, i8), b: &(Hit, u32, u8, i8)| {
-        b.0.score.total_cmp(&a.0.score).then_with(|| b.3.cmp(&a.3)).then_with(|| a.0.ent.cmp(&b.0.ent)).then_with(|| a.0.num.cmp(&b.0.num))
+    let cmp_hit = |a: &(RankedHit, u32, u8, i8), b: &(RankedHit, u32, u8, i8)| {
+        b.0.hit
+            .score
+            .total_cmp(&a.0.hit.score)
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.hit.ent.cmp(&b.0.hit.ent))
+            .then_with(|| a.0.hit.num.cmp(&b.0.hit.num))
     };
     let top_k = (p.limit.saturating_mul(4)).max(40);
     let split = if hits.len() > top_k.saturating_mul(3) {
@@ -3726,14 +3796,15 @@ fn run(
     // its boundary): once; distinct feature kinds sharing a name nearby (e.g. a street and a locality) stay separate.
     // A group led by an accessory is answered by a higher-tier member within `REPRESENT`, keeping the group's score.
     const REPRESENT: f32 = 0.5;
-    let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
+    let mut out: Vec<RankedHit> = Vec::with_capacity(p.limit);
     // (name, 0 for a house on a street else NONE, x, y, kind, tier, index in `out`)
     let mut kept: Vec<(u32, u32, i32, i32, u8, i8, usize)> = Vec::new();
-    let mut push_dedup = |slice: &[(Hit, u32, u8, i8)]| {
-        for &(h, name, kind, tier) in slice {
+    let mut push_dedup = |slice: &[(RankedHit, u32, u8, i8)]| {
+        for &(r, name, kind, tier) in slice {
+            let h = r.hit;
             let full = out.len() >= p.limit;
             // (sorted: when full, stop immediately if no kept entry is an accessory or nothing further can replace)
-            if full && (!kept.iter().any(|k| k.5 < 0) || out.iter().map(|o| o.score).fold(f32::MAX, f32::min) - h.score > REPRESENT) {
+            if full && (!kept.iter().any(|k| k.5 < 0) || out.iter().map(|o| o.hit.score).fold(f32::MAX, f32::min) - h.score > REPRESENT) {
                 break;
             }
             let name = if s.v4 && name == NONE { s.ent_name(h.ent) } else { name };
@@ -3742,8 +3813,8 @@ fn run(
             };
             if let Some(k) = kept.iter_mut().find(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == !h.is_street_house() && near_hit(k)) {
                 // (only an accessory is replaced)
-                if k.5 < 0 && tier > k.5 && out[k.6].score - h.score <= REPRESENT {
-                    out[k.6] = Hit { score: out[k.6].score, ..h };
+                if k.5 < 0 && tier > k.5 && out[k.6].hit.score - h.score <= REPRESENT {
+                    out[k.6] = RankedHit { hit: Hit { score: out[k.6].hit.score, ..h }, flags: r.flags };
                     k.5 = tier;
                 }
                 continue;
@@ -3752,11 +3823,11 @@ fn run(
                 continue;
             }
             kept.push((name, if h.is_street_house() { 0 } else { NONE }, h.x, h.y, kind, tier, out.len()));
-            out.push(h);
+            out.push(r);
         }
         out.len() >= p.limit
             && (!kept.iter().any(|k| k.5 < 0)
-                || slice.last().is_some_and(|l| out.iter().map(|o| o.score).fold(f32::MAX, f32::min) - l.0.score > REPRESENT))
+                || slice.last().is_some_and(|l| out.iter().map(|o| o.hit.score).fold(f32::MAX, f32::min) - l.0.hit.score > REPRESENT))
     };
     if !push_dedup(&hits[..split]) && split < hits.len() {
         hits[split..].sort_unstable_by(cmp_hit);

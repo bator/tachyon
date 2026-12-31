@@ -8570,7 +8570,7 @@ fn house_numbers_as_the_map_writes_them() {
     let streets: [Street; 8] = [
         ("fj", "Narewa Road", "Nadi", 177.39, -17.79, &["7"]),
         ("fj", "Narewa Road", "Nadi", 177.42, -17.83, &["SK49", "Naisoso R 6"]),
-        ("fj", "Main Street", "Suva", 178.44, -18.14, &["3B", "14"]),
+        ("fj", "Main Street", "Suva", 178.44, -18.14, &["3B", "14", "1/2", "A15", "113-55"]),
         ("cu", "Ronda", "La Habana", -82.382, 23.135, &["Edif 17", "8"]),
         ("mm", "84th Street", "Mandalay", 96.09, 21.97, &["Block 491", "12"]),
         ("mn", "Engels Street", "Ulaanbaatar", 106.89, 47.91, &["8", "8B bair"]),
@@ -8621,8 +8621,21 @@ fn house_numbers_as_the_map_writes_them() {
         ("Engels Street 8, Ulaanbaatar", "Engels Street", Some("8")),
         ("rua 49 e76 luanda", "Rua 49", Some("E76")),
         ("3B Main Street, Suva", "Main Street", Some("3B")),
-        // the flat of another house is not the house "3B"
+        // the flat of another house is not the house "3B" (street-first, place-first, or multi-comma)
         ("Main Street 12 Apt 3B, Suva", "Main Street", None),
+        ("Suva, Main Street 12 Apt 3B", "Main Street", None),
+        ("Main Street, 12, Apt 3B, Suva", "Main Street", None),
+        ("Suva, Main Street 12, Apt 3B", "Main Street", None),
+        // punctuated numeric houses ("1/2", "113-55") must not collide with unbroken plain numbers / ZIP codes
+        ("Main Street 12, Suva", "Main Street", None),
+        ("Main Street, 11355 Suva", "Main Street", None),
+        // commas must not glue separate tokens into a stored house number ("A, 15" != "A15", "SK, 49" != "SK49")
+        ("Main Street A, 15, Suva", "Main Street", None),
+        ("SK, 49, Narewa Road, Nadi", "Narewa Road", None),
+        // substring of a street number ("4" inside "84th") does not explain another house number
+        ("84th Street 4 Apt Block 491, Mandalay", "84th Street", None),
+        // non-existent street matching only the generic street kind never hands out houses (#35/#76)
+        ("Nonexistent Street 3B, Suva", "Main Street", None),
     ] {
         for limit in [1, 5] {
             let hits = w.search(&Query { q: q.into(), limit, typos: true, ..Default::default() });
@@ -8632,6 +8645,85 @@ fn house_numbers_as_the_map_writes_them() {
             assert_eq!(p["housenumber"].as_str(), want_hn, "{q}: {v}");
         }
     }
+
+    // `layer=street` filter must keep bare streets and never promote them into `place=house` hits
+    let street_flt = std::sync::Arc::new(tachyon::world::Filter::parse(&[], &["street"]));
+    let flt_hits = w.search(&Query {
+        q: "Ronda edif 17, La Habana".into(),
+        limit: 5,
+        typos: true,
+        filter: Some(street_flt.clone()),
+        ..Default::default()
+    });
+    assert!(!flt_hits.is_empty(), "layer=street must not erase valid street hit");
+    assert!(!flt_hits[0].is_street_house(), "layer=street must not promote street to house");
+    assert!(w.keeps(&street_flt, &flt_hits[0]));
+
+    // `bbox` must reject stored house numbers located outside the bounding box
+    let mut b_gb = Builder::new("gb", text::country_langs("gb"));
+    b_gb.add(&Place {
+        osm_type: b'W',
+        osm_id: 9001,
+        kind: Kind::Street,
+        names: vec!["High Street".into()],
+        postcode: "E1 6AN".into(),
+        city: "London".into(),
+        cc: "gb".into(),
+        lon: -0.075,
+        lat: 51.518,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        ..Default::default()
+    });
+    b_gb.add(&Place {
+        osm_type: b'N',
+        osm_id: 9002,
+        kind: Kind::House,
+        street: "High Street".into(),
+        housenumber: "E1".into(),
+        postcode: "E1 6AN".into(),
+        city: "London".into(),
+        cc: "gb".into(),
+        lon: -0.075,
+        lat: 51.518,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_gb.add(&Place {
+        osm_type: b'N',
+        osm_id: 9003,
+        kind: Kind::House,
+        street: "High Street".into(),
+        housenumber: "SK99".into(),
+        postcode: "E1 6AN".into(),
+        city: "London".into(),
+        cc: "gb".into(),
+        lon: -0.090,
+        lat: 51.530,
+        key: "place".into(),
+        value: "house".into(),
+        ..Default::default()
+    });
+    b_gb.finish(&dir.join("gb.idx"), "test").unwrap();
+    let w2 = World::open(&dir).unwrap();
+    // UK alphanumeric postcode "E1 6AN" must not be matched as house "E1"
+    for q in ["High Street E1 6AN", "High Street, E1 6AN"] {
+        let hits = w2.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w2.photon_json(&hits, "en")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), None, "{q}: {v}");
+    }
+    // House "SK99" at (-0.090, 51.530) lies outside tight bbox around street centroid (-0.075, 51.518)
+    let bbox_hits = w2.search(&Query {
+        q: "SK99 High Street, London".into(),
+        limit: 5,
+        typos: true,
+        bbox: Some([-0.080, 51.515, -0.070, 51.521]),
+        ..Default::default()
+    });
+    assert!(!bbox_hits.is_empty());
+    assert!(!bbox_hits[0].is_street_house(), "out-of-bbox stored house must not bypass bbox");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
