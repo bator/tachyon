@@ -4556,7 +4556,8 @@ fn run(
         hits.push((RankedHit { hit: Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, flags: hflags }, hit_name, e.kind, tier));
         if typos {
             let every_word = unmatched_non_kind == 0 && partial.is_none();
-            as_typed |= e.kind == 1 && every_word && !street_typo;
+            // ("Улциа 11" is the street "Улица 11", not number 11 on "Улица 34")
+            as_typed |= e.kind == 1 && every_word && (!street_typo || (num_named != 0 && num == NONE && missing == 0));
             house_of_every_word |= every_word && (exact_house || matched_poi_hnr);
             misspelled.push((damped, every_word));
         }

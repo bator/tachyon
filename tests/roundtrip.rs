@@ -10557,6 +10557,46 @@ fn wave4_hn_postings_prefix_routing_and_audit_guards() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Several countries share the one-degree cell under the centre of the map: the one the map is on is asked as well, not
+/// only the first two, or an address of Liechtenstein is found in Switzerland.
+#[test]
+fn every_country_under_the_map_is_asked() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-under-the-map", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (c, (cc, lon, lat)) in [("at", 9.95, 47.45), ("ch", 9.05, 47.46), ("de", 9.6, 47.7), ("li", 9.53, 47.24)].into_iter().enumerate() {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        let place =
+            |n: usize, kind| Place { osm_type: b'W', osm_id: (10 * c + n) as u64, kind, lon, lat, cc: cc.into(), ..Default::default() };
+        b.add(&Place {
+            names: vec!["Lettenstrasse".into()],
+            importance: 0.1,
+            key: "highway".into(),
+            value: "residential".into(),
+            ..place(1, Kind::Street)
+        });
+        b.add(&Place {
+            street: "Lettenstrasse".into(),
+            housenumber: "56".into(),
+            key: "place".into(),
+            value: "house".into(),
+            ..place(2, Kind::House)
+        });
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    for (lon, lat, cc) in [(9.52, 47.23, "LI"), (9.06, 47.45, "CH"), (9.94, 47.44, "AT"), (9.61, 47.71, "DE")] {
+        for q in ["Lettenstrasse 56", "Lettenstrase 56"] {
+            let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, lon: Some(lon), lat: Some(lat), ..Default::default() });
+            let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+            assert_eq!(v["features"][0]["properties"]["countrycode"].as_str(), Some(cc), "{q}: {v}");
+        }
+    }
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// More countries than are all asked when no word is known: the one meant has to be found by its misspelled words.
 #[test]
 fn misspelled_words_choose_the_country() {
@@ -10577,9 +10617,11 @@ fn misspelled_words_choose_the_country() {
         ("ch", "Spitzstrasse", "Reckingen", "4"),
         ("lu", "Rue du Soleil", "Steinsel", "6"),
         ("be", "Rue du Soleil", "Namur", "6"),
+        ("mk", "Улица 11", "Илинден", "5"),
+        ("mk", "Улица 34", "Илинден", "11"),
     ];
     let others = ["de", "fr", "es", "pt", "nl", "pl", "cz", "sk", "si", "hr", "se", "fi", "dk"];
-    for (c, cc) in ["hu", "it", "at", "ro", "ch", "lu", "be"].into_iter().chain(others).enumerate() {
+    for (c, cc) in ["hu", "it", "at", "ro", "ch", "lu", "be", "mk"].into_iter().chain(others).enumerate() {
         let mut b = Builder::new(cc, text::country_langs(cc));
         let own = streets.iter().filter(|s| s.0 == cc).copied();
         let list: Vec<_> = if others.contains(&cc) { vec![(cc, "Budapest", "Orzari", "35")] } else { own.collect() };
@@ -10633,6 +10675,8 @@ fn misspelled_words_choose_the_country() {
         ("Grabenwarh 20, Ligist", "AT", "Grabenwarth", Some("20")),
         // a word more, which no entry has
         ("Spitzstrassr 4, Reckingen VS", "CH", "Spitzstrasse", Some("4")),
+        // the number is the street's, not a house on its neighbour
+        ("Улциа 11, Илинден", "MK", "Улица 11", None),
     ] {
         // (without a map, and with the map on another country)
         for centre in [None, Some((23.0, 47.0))] {

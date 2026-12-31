@@ -44,7 +44,8 @@ thread_local! {
     static REV_SCRATCH: RefCell<RevScratch> = RefCell::new(RevScratch::new());
 }
 
-/// Shards asked first besides the one under the centre: those within half the view.
+/// Shards asked first: those with something in the one-degree cell of the centre, and up to this many within half
+/// the view.
 const STAGE1_NEAR: usize = 2;
 /// Shards asked at most when the first have no full answer.
 const STAGE2_NEAR: usize = 6;
@@ -1074,12 +1075,13 @@ impl World {
         }
         let far = |h: &Hit| search::metres(lon, lat, h.x as f64 / UNIT, h.y as f64 / UNIT) / 1000.0 > reach;
         let digits = p.q.chars().any(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
-        // the country under the centre first (and the next when the view reaches well into it): when one has an
+        // the countries around the centre first (Liechtenstein, too, not only its neighbours), and the next when the
+        // view reaches well into it: when one has an
         // answer near the view with every word as typed, the countries of towns the words name elsewhere are not
         // asked, and the world shard is asked without typos
         let mut typed = false;
         for (k, &(d, i)) in near.iter().enumerate() {
-            if k == 0 || (k < STAGE1_NEAR && d <= reach * 0.5) {
+            if k == 0 || (k < STAGE1_NEAR && d <= reach * 0.5) || (k < STAGE2_NEAR && d == 0.0) {
                 if asked.contains(&i) {
                     continue;
                 }
