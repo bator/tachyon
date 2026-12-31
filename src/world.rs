@@ -164,6 +164,16 @@ fn starts_with_house_num(q: &str) -> bool {
             && rest[1..].bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// How many shards are looked into for misspelled words, and how many of them are asked.
+const MISSPELLED_LOOK: usize = 64;
+const MISSPELLED_ASK: usize = 6;
+
+/// How much a shard has under some words: the largest place they name, or else their entries.
+fn place_weight(s: &Shard, lo: u32, hi: u32) -> u64 {
+    let places: u64 = s.adm_with(lo, hi).iter().take(16).map(|&p| s.adm_member_bytes(p as u32) as u64).sum();
+    places.min(100_000_000) * 16 + s.post_bytes(lo, hi) as u64
+}
+
 impl World {
     /// Opens one shard file, or every `*.idx` in a directory.
     pub fn open(path: &Path) -> Result<World, String> {
@@ -918,6 +928,13 @@ impl World {
             }
         }
         let mut resolved = false;
+        if p.typos && !any_full && self.shards.len() > 1 {
+            let done;
+            (hits, done) = self.ask_misspelled(p, hits, &mut asked, |_| guessed_any);
+            if done {
+                return (hits, asked);
+            }
+        }
         // When strict all-word shard guessing found no full matching hit (for example an inflected Lithuanian town
         // like "Pabiržio" for "Pabiržis" or a typo in a multi-country deployment with >16 shards), try a bounded
         // Bloom + postcode relaxed shard guess with typos enabled (#64).
@@ -1124,8 +1141,18 @@ impl World {
         }
         if !full {
             let plain = Query { typos: false, ..p.clone() };
+            let as_typed_from = asked.len();
             for i in self.guess(p) {
                 ask(i, &plain, &mut asked, &mut hits, &mut full);
+            }
+            if !full && p.typos {
+                let as_typed = asked[as_typed_from..].to_vec();
+                push_back_far(p, lon, lat, &mut hits);
+                hits = self.merge(p, hits);
+                (hits, _) = self.ask_misspelled(p, hits, &mut asked, |i| as_typed.contains(&i));
+                if !hits.is_empty() {
+                    return (hits, asked);
+                }
             }
         }
         if hits.is_empty() && p.typos {
@@ -1805,6 +1832,140 @@ impl World {
         };
         let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::of(&s.meta.cc, &p.q));
         parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4 && epc == *q)
+    }
+
+    /// The shards that know every word of the query as typed or as a misspelling, best first, at most
+    /// `MISSPELLED_ASK`. For a query no shard has an answer to with every word: "Vioa utca 35, Budapest" is a street of
+    /// Hungary, though Hungary has no "Vioa" and another country may have one.
+    ///
+    /// Looking for misspellings goes through a part of the dictionary, so only the shards most likely to be meant
+    /// are looked into: first those that have the postcode, then those that have more of the words as typed, and of
+    /// these the ones where such a word is a large place. The dictionary is only read, no search is made for this.
+    fn guess_misspelled(&self, p: &Query) -> Vec<usize> {
+        let bbox_shards = p.bbox.map(|b| self.shards_in_bbox(b));
+        let ends_dot = p.q.trim_end().ends_with('.');
+        let live_last = !ends_dot && search::words_of(&p.q, 0).last().is_none_or(|w| !w.as_bytes()[0].is_ascii_digit());
+        // (has the postcode, words as typed, their weight, shard, the words it does not have)
+        let mut likely: Vec<(bool, u32, u64, usize, Vec<String>)> = Vec::new();
+        for (i, s) in self.shards.iter().enumerate() {
+            if Some(i) == self.world || bbox_shards.as_ref().is_some_and(|b| !b.contains(&i)) {
+                continue;
+            }
+            let langs = s.effective_langs();
+            let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::of(&s.meta.cc, &p.q));
+            let words = search::words_query_of(&parsed.text, langs, live_last);
+            let n = words.len().min(search::MAX_WORDS);
+            let dict = s.dict();
+            let (mut known, mut weight, mut unknown) = (0u32, 0u64, Vec::new());
+            for (k, w) in words.iter().take(n).enumerate() {
+                let last = live_last && k + 1 == n;
+                let w = if last { w.as_str() } else { crate::text::synonym_of(w, &s.meta.synonyms) };
+                if w.as_bytes()[0].is_ascii_digit()
+                    || crate::text::is_street_kind(w, langs)
+                    || s.is_custom_synonym_target(w)
+                    || (k >= 2 && crate::text::is_admin_qualifier(w, langs))
+                {
+                    continue;
+                }
+                let range = if last {
+                    s.may_have_prefix(w).then(|| dict.prefix_range(w)).filter(|r| r.1 > r.0)
+                } else {
+                    s.may_have_word(w).then(|| dict.find(w)).flatten().map(|t| (t, t + 1))
+                };
+                let split = || {
+                    crate::text::split_suffix(w, langs)
+                        .filter(|(a, b)| s.may_have_word(a) && s.may_have_word(b) && dict.find(b).is_some())
+                        .and_then(|(a, _)| dict.find(a))
+                        .map(|t| (t, t + 1))
+                };
+                match range.or_else(split) {
+                    Some((a, b)) => {
+                        known += 1;
+                        weight = weight.max(place_weight(s, a, b.min(a + 8)));
+                    }
+                    None => unknown.push(w.to_string()),
+                }
+            }
+            let has_postcode = parsed.nums.iter().any(|(q, digits)| {
+                (*digits == 0 || *digits >= 4) && (3..=16).contains(&q.len()) && {
+                    let key = format!("\x1f{q}");
+                    [key.as_str(), q].iter().any(|k| s.may_have_word(k) && dict.find(k).is_some())
+                }
+            });
+            // (a shard may have a misspelled word as typed, once, and was then asked for just that: "Straad Orzari";
+            // when no word is known, "Budapst", they are looked for everywhere)
+            if unknown.len() <= 2 {
+                likely.push((has_postcode, known, weight, i, unknown));
+            }
+        }
+        likely.sort_unstable_by(|a, b| b.cmp(a));
+        likely.truncate(MISSPELLED_LOOK);
+        let mut found: Vec<(bool, std::cmp::Reverse<usize>, u64, usize)> = Vec::new();
+        for (postcode, _, mut weight, i, unknown) in likely {
+            let s = &self.shards[i];
+            // (one of three letters, the "VS" of "Spitzstrassr 4, Reckingen VS", is not misspelled but unknown)
+            let all = unknown.iter().filter(|w| w.chars().nth(3).is_some()).all(|w| {
+                let near = search::misspelling_of(s, w);
+                weight = near.iter().map(|&t| place_weight(s, t, t + 1)).max().unwrap_or(0).max(weight);
+                !near.is_empty()
+            });
+            if all {
+                found.push((postcode, std::cmp::Reverse(unknown.len()), weight, i));
+            }
+        }
+        found.sort_unstable_by(|a, b| b.cmp(a));
+        found.iter().take(MISSPELLED_ASK).map(|f| f.3).collect()
+    }
+
+    /// A misspelled word is in no country's dictionary, or by chance in the wrong one's: asks the countries of
+    /// `guess_misspelled` that were not asked, or (`again`) only for the words as typed. Returns the answers with those
+    /// there were, and whether one has every word.
+    fn ask_misspelled(&self, p: &Query, mut hits: Vec<Hit>, asked: &mut Vec<usize>, again: impl Fn(usize) -> bool) -> (Vec<Hit>, bool) {
+        let retry: Vec<usize> = self.guess_misspelled(p).into_iter().filter(|&i| !asked.contains(&i) || again(i)).collect();
+        if retry.is_empty() {
+            return (hits, false);
+        }
+        let house = |h: &[Hit]| h.first().is_some_and(|h| self.is_house(h));
+        let (mut every_word, mut more) = (Vec::new(), Vec::new());
+        for i in retry {
+            self.asked[i].fetch_add(1, Relaxed);
+            let (found, full) = search::search_memo(&self.shards[i], i as u16, p, Some(&self.memo));
+            if full { &mut every_word } else { &mut more }.extend(found);
+            if !asked.contains(&i) {
+                asked.push(i);
+            }
+        }
+        if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
+            push_back_far(p, lon, lat, &mut every_word);
+            push_back_far(p, lon, lat, &mut more);
+        }
+        if every_word.is_empty() {
+            // (nothing better than a house found with the words as typed)
+            if !house(&hits) {
+                hits.extend(more);
+                hits = self.merge(p, hits);
+            }
+            return (hits, false);
+        }
+        hits.extend(more);
+        hits = self.merge(p, hits);
+        let mut best = self.merge(p, every_word);
+        // An answer with every word, one of them misspelled, comes before one that leaves a word out: the house
+        // "Ligist 20" is not "Grabenwarh 20, Ligist". Unless only the latter has the number.
+        let lead = (house(&best) || !house(&hits)).then(|| best[0]);
+        best.extend(hits);
+        let mut hits = self.merge(p, best);
+        if let Some(lead) = lead {
+            hits.retain(|h| (h.shard, h.ent, h.num) != (lead.shard, lead.ent, lead.num));
+            hits.insert(0, lead);
+            hits.truncate(p.limit);
+        }
+        (hits, true)
+    }
+
+    /// A house number was found: on a street, or as a place of its own.
+    fn is_house(&self, h: &Hit) -> bool {
+        h.is_street_house() || self.shards[h.shard as usize].ent(h.ent).hnr != NONE
     }
 
     fn ask(&self, p: &Query, shards: &[usize], guessed: usize, world_hits: Option<Vec<Hit>>) -> (Vec<Hit>, Vec<usize>, bool) {

@@ -10556,3 +10556,99 @@ fn wave4_hn_postings_prefix_routing_and_audit_guards() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// More countries than are all asked when no word is known: the one meant has to be found by its misspelled words.
+#[test]
+fn misspelled_words_choose_the_country() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-misspelled", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // (country, street, town, house number)
+    let streets = [
+        ("hu", "Viola utca", "Budapest", "35"),
+        ("hu", "Rákóczi utca", "Budapest", "42"),
+        ("it", "Via Budapest", "Sassari", "35"),
+        ("at", "Grabenwarth", "Ligist", "20"),
+        ("at", "Ligist", "Ligist", "20"),
+        ("ro", "Strada Orzari", "București", "68"),
+        ("ro", "Straad", "Arad", "1"),
+        ("ch", "Spitzstrasse", "Reckingen", "4"),
+        ("lu", "Rue du Soleil", "Steinsel", "6"),
+        ("be", "Rue du Soleil", "Namur", "6"),
+    ];
+    let others = ["de", "fr", "es", "pt", "nl", "pl", "cz", "sk", "si", "hr", "se", "fi", "dk"];
+    for (c, cc) in ["hu", "it", "at", "ro", "ch", "lu", "be"].into_iter().chain(others).enumerate() {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        let own = streets.iter().filter(|s| s.0 == cc).copied();
+        let list: Vec<_> = if others.contains(&cc) { vec![(cc, "Budapest", "Orzari", "35")] } else { own.collect() };
+        for (i, (_, street, city, hn)) in list.into_iter().enumerate() {
+            let place = |n: usize, kind| Place {
+                osm_type: b'W',
+                osm_id: (1000 * c + 10 * i + n) as u64,
+                kind,
+                city: city.into(),
+                lon: 5.0 + c as f64 + 0.01 * i as f64,
+                lat: 47.0,
+                cc: cc.into(),
+                ..Default::default()
+            };
+            b.add(&Place { names: vec![city.into()], importance: 0.6, key: "place".into(), value: "city".into(), ..place(1, Kind::Place) });
+            b.add(&Place {
+                names: vec![street.into()],
+                importance: 0.1,
+                key: "highway".into(),
+                value: "residential".into(),
+                ..place(2, Kind::Street)
+            });
+            b.add(&Place {
+                street: street.into(),
+                housenumber: hn.into(),
+                key: "place".into(),
+                value: "house".into(),
+                ..place(3, Kind::House)
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    for (q, cc, street, hn) in [
+        // as typed: nothing changes
+        ("Viola utca 35, Budapest", "HU", "Viola utca", Some("35")),
+        ("Via Budapest 35, Sassari", "IT", "Via Budapest", Some("35")),
+        ("Rue du Soleil 6, Namur", "BE", "Rue du Soleil", Some("6")),
+        // the street, the town, or both misspelled
+        ("Vioa utca 35, Budapest", "HU", "Viola utca", Some("35")),
+        ("Rákócczi utca 42, Budapest", "HU", "Rákóczi utca", Some("42")),
+        ("Viola utca 35, Budapst", "HU", "Viola utca", Some("35")),
+        ("Vioa utca 35, Budapst", "HU", "Viola utca", Some("35")),
+        ("Vioa utca, Budapest", "HU", "Viola utca", None),
+        // a street of that name in another country leaves the town out
+        ("Rue du Soleil 6, Steinseel", "LU", "Rue du Soleil", Some("6")),
+        // a word that exists by chance
+        ("Straad Orzari 68, București", "RO", "Strada Orzari", Some("68")),
+        // a house that has only the town's name
+        ("Grabenwarh 20, Ligist", "AT", "Grabenwarth", Some("20")),
+        // a word more, which no entry has
+        ("Spitzstrassr 4, Reckingen VS", "CH", "Spitzstrasse", Some("4")),
+    ] {
+        // (without a map, and with the map on another country)
+        for centre in [None, Some((23.0, 47.0))] {
+            let (lon, lat) = (centre.map(|c| c.0), centre.map(|c| c.1));
+            let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, lon, lat, ..Default::default() });
+            let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+            let p = &v["features"][0]["properties"];
+            assert_eq!(p["countrycode"].as_str(), Some(cc), "{q}: {v}");
+            assert_eq!(p[if hn.is_some() { "street" } else { "name" }].as_str(), Some(street), "{q}: {v}");
+            assert_eq!(p["housenumber"].as_str(), hn, "{q}: {v}");
+        }
+    }
+    // one word alone
+    let hits = w.search(&Query { q: "Budapst".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["countrycode"].as_str(), Some("HU"), "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
