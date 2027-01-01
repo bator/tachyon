@@ -1424,7 +1424,61 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
     strip(out)
 }
 
-fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> (Vec<RankedHit>, bool, bool, bool) {
+/// A shard's hits, whether they have every word, whether words were misspelled, and whether an exact search was enough.
+type ShardAnswer = (Vec<RankedHit>, bool, bool, bool);
+
+fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> ShardAnswer {
+    if s.meta.cc != "jp" || !p.q.contains(|c: char| c.is_numeric()) {
+        return search_shard_read_named(s, shard, p, memo, pass);
+    }
+    let out = search_shard_read_in_prefecture(s, shard, p, memo, pass);
+    let q = text::normalize_numbers(&p.q);
+    let Some((written, typed)) = crate::asia::with_chome(&q) else { return out };
+    // The map has "浜脇" with the number "2-1-13" as well as "浜脇二丁目" with "1-13"
+    let is_typed = |h: &RankedHit| {
+        h.hit.is_street_house() && s.num(&s.ent(h.hit.ent), h.hit.num).is_some_and(|(n, ..)| text::normalize_numbers(&n) == typed)
+    };
+    if out.0.first().is_some_and(is_typed) {
+        return out;
+    }
+    let chome = search_shard_read_in_prefecture(s, shard, &Query { q: written, ..p.clone() }, memo, pass);
+    if chome.1 && !chome.0.is_empty() {
+        chome
+    } else {
+        out
+    }
+}
+
+/// The address register of Japan has no prefectures, so "島根県浜田市竹迫町1901" is only the town for it and
+/// "浜田市竹迫町1901" the house. Cities of the same name are told apart by where the town is.
+fn search_shard_read_in_prefecture(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> ShardAnswer {
+    let out = search_shard_read_named(s, shard, p, memo, pass);
+    let house = |h: &RankedHit| h.hit.is_street_house() || (s.ent(h.hit.ent).kind == 2 && s.ent(h.hit.ent).hnr != NONE);
+    let Some(town) = out.0.first().filter(|h| !house(h)).map(|h| h.hit) else { return out };
+    let Some(rest) = crate::asia::without_prefecture(&p.q) else { return out };
+    let more = Query { q: rest.to_string(), limit: p.limit.max(8), ..p.clone() };
+    let mut hits = search_shard_read_named(s, shard, &more, memo, pass);
+    let at = |v: i32| v as f64 / s.unit();
+    let typed = text::normalize_numbers(rest);
+    let is_named = |h: &RankedHit| {
+        s.str(s.ent(h.hit.ent).name).is_some_and(|n| {
+            let n = text::normalize_numbers(&n);
+            typed.replace(' ', "").contains(n.trim_start_matches("大字"))
+        })
+    };
+    hits.0.retain(|h| house(h) && metres(at(town.x), at(town.y), at(h.hit.x), at(h.hit.y)) < SAME_TOWN && (hits.1 || is_named(h)));
+    if hits.0.is_empty() {
+        return out;
+    }
+    hits.1 = true;
+    hits.0.truncate(p.limit);
+    hits
+}
+
+/// How far a house may be from the middle of its town, in metres.
+const SAME_TOWN: f64 = 30_000.0;
+
+fn search_shard_read_named(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> ShardAnswer {
     let out = search_shard_read_as_address(s, shard, p, memo, pass);
     if !has_numbered_names(&s.meta.cc) || !p.q.contains(|c: char| c.is_numeric()) {
         return out;

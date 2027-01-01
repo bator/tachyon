@@ -10660,6 +10660,95 @@ fn a_small_country_with_every_word_is_asked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Japanese addresses in the short form people write ("浜脇2-1-13"), and with a prefecture, which the address register
+/// does not have.
+#[test]
+fn short_japanese_addresses_and_prefectures() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-short-japanese", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("jp", text::country_langs("jp"));
+    let mut id = 0;
+    let mut add = |lon: f64, p: Place| {
+        id += 1;
+        b.add(&Place { osm_type: b'N', osm_id: id, lon, lat: 34.0, cc: "jp".into(), ..p });
+    };
+    // (the towns are on the map with their prefecture, the houses in the register without it)
+    for (lon, name, city, state) in [
+        (131.0, "浜脇", "別府市", "大分県"),
+        (131.01, "浜脇二丁目", "別府市", "大分県"),
+        (132.0, "竹迫町", "浜田市", "島根県"),
+        (133.0, "府川町", "府中市", "広島県"),
+        (139.0, "府川町", "府中市", "東京都"),
+    ] {
+        add(
+            lon,
+            Place {
+                kind: Kind::Place,
+                names: vec![name.into()],
+                city: city.into(),
+                state: state.into(),
+                importance: 0.3,
+                key: "place".into(),
+                value: "neighbourhood".into(),
+                ..Default::default()
+            },
+        );
+    }
+    for (lon, street, hnr, city) in [
+        (131.0, "浜脇", "2-2", "別府市"),
+        (131.001, "浜脇一丁目", "2", "別府市"),
+        (131.011, "浜脇二丁目", "1-13", "別府市"),
+        (131.012, "浜脇二丁目", "2", "別府市"),
+        (131.02, "石垣", "3-4-5", "別府市"),
+        (131.021, "石垣三丁目", "4-5", "別府市"),
+        (132.001, "竹迫町", "1901", "浜田市"),
+        (132.002, "大字大袋", "70", "浜田市"),
+        (139.001, "府川町", "315", "府中市"),
+    ] {
+        add(
+            lon,
+            Place {
+                kind: Kind::House,
+                street: street.into(),
+                housenumber: hnr.into(),
+                city: city.into(),
+                key: "building".into(),
+                value: "yes".into(),
+                ..Default::default()
+            },
+        );
+    }
+    b.finish(&dir.join("jp.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (q, street, number, lon) in [
+        ("大分県別府市浜脇2-1-13", "浜脇二丁目", "1-13", 131.011),
+        ("別府市浜脇２−１−１３", "浜脇二丁目", "1-13", 131.011),
+        ("別府市 浜脇 2-1-13", "浜脇二丁目", "1-13", 131.011),
+        ("別府市浜脇2丁目1番13号", "浜脇二丁目", "1-13", 131.011),
+        // the map has these numbers on the area itself
+        ("別府市浜脇2-2", "浜脇", "2-2", 131.0),
+        ("別府市石垣3-4-5", "石垣", "3-4-5", 131.02),
+        ("島根県浜田市竹迫町1901", "竹迫町", "1901", 132.001),
+        ("島根県 浜田市 竹迫町 1901番地", "竹迫町", "1901", 132.001),
+        ("浜田市大袋70", "大字大袋", "70", 132.002),
+        ("東京都府中市府川町315", "府川町", "315", 139.001),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 1, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+        let (p, at) = (&v["features"][0]["properties"], &v["features"][0]["geometry"]["coordinates"][0]);
+        assert_eq!((p["street"].as_str(), p["housenumber"].as_str()), (Some(street), Some(number)), "{q}: {v}");
+        assert!((at.as_f64().unwrap() - lon).abs() < 0.0005, "{q}: {v}");
+    }
+    // the house is in the other city of this name
+    let hits = w.search(&Query { q: "広島県府中市府川町315".into(), limit: 1, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["state"].as_str(), Some("広島県"), "{v}");
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Where streets are named by a number, the number of the query is the street's and not that of a house on any other
 /// street of the kind, unless the query names that street.
 #[test]
