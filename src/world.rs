@@ -172,7 +172,7 @@ const MISSPELLED_LOOK: usize = 64;
 const MISSPELLED_ASK: usize = 6;
 /// How many countries that have all the words are asked, one after the other, when none of the first has them in one
 /// entry.
-const GUESS_MORE: usize = 64;
+const GUESS_MORE: usize = 128;
 
 /// How much a shard has under some words: the largest place they name, or else their entries.
 fn place_weight(s: &Shard, lo: u32, hi: u32) -> u64 {
