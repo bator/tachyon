@@ -4,9 +4,9 @@
 
 A world geocoder in a single Rust binary. No JVM, no OpenSearch, no database beside it. Drop-in [Photon](https://github.com/komoot/photon) API.
 
-Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet is **9.1x smaller on disk than Photon** (220 prebuilt shards on GHCR, **10.02 GiB**), cold-starts in **0.09 seconds** (`2.9 MiB` idle heap), reaches **2,762 req/s on 4 pinned cores** (**17.9x faster than Photon 1.3.0** on the same 4 cores and same OSM planet), sustains **3,625 req/s on 8 GB RAM** (8 cores), and still runs the whole planet inside a **hard 512 MB RAM cap** (`74.4 req/s` peak, zero OOM kills).
+Tachyon turns typed text into addresses, house numbers, streets, towns and points of interest while you type, handling typos, missing accents, abbreviations and mixed scripts. Every country compiles into a single read-only memory-mapped file (`.idx`). The entire OpenStreetMap planet is **8.2x smaller on disk than Photon** (220 prebuilt shards on GHCR, **11.21 GiB** with native `1e-7` 1.1 cm OSM coordinate precision), cold-starts in **0.10 seconds** (`2.9 MiB` idle heap, `90 MiB` peak heap), reaches **3,353 req/s on 4 pinned cores** (**21.7x faster than Photon 1.3.0** on the same 4 cores and same OSM planet), sustains **3,625 req/s on 8 GB RAM** (8 cores), and still runs the whole planet inside a **hard 512 MB RAM cap** (`70.7 req/s` peak, zero OOM kills).
 
-General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **9.1x**, lifts planet throughput by **18x to 70x+**, and beats Photon's accuracy across worldwide and sealed country benchmarks.
+General-purpose search engines pay for inverted-index segments, live document updates and long-text scoring that a geocoder never uses. Designing the file format and search engine strictly for geocoding cuts disk usage by **8.2x**, lifts planet throughput by **22x to 70x+**, and beats Photon's accuracy across every worldwide and sealed country benchmark category.
 
 ---
 
@@ -14,20 +14,20 @@ General-purpose search engines pay for inverted-index segments, live document up
 
 Measured on one machine (`Intel Core i9-13900K`, 4 pinned cores `0-3`, `--answer-cache-mb 0`, `--no-warm`) against Photon 1.3.0 (`-Xmx8g`) on the **exact same 220-country OSM planet export** and **exact same 12,000 stratified forward + 6,000 reverse worldwide queries** (plus 8-core open-loop load curves below). Full methodology, hardware specs and raw tables live in [docs/benchmark.md](docs/benchmark.md).
 
-| Worldwide Planet (`v0.2.22`, 4 pinned cores) | Tachyon `v0.2.22` | Photon 1.3.0 | Advantage |
+| Worldwide Planet (`v0.2.23`, 4 pinned cores) | Tachyon `v0.2.23` | Photon 1.3.0 | Advantage |
 | --- | ---: | ---: | --- |
-| **Disk (220-country planet)** | **10.02 GiB** | 92 GiB (`98.3 GB`) | **9.1x smaller** |
-| **Cold start ready** (evicted cache) | **0.086 s** (`0.10 s` @ 512M) | 4.22 s | **49x faster** |
-| **Peak RAM (`VmRSS` / own heap)** | **7.68 GiB / 104 MiB** | 29.46 GiB / 3.62 GiB | **35x less heap** |
-| **Peak16 throughput** (4 cores, no cache) | **2,762 req/s** (`4.0 ms` p50) | 154.5 req/s (`87.6 ms` p50) | **17.9x faster** |
-| **Open-loop `@1,500 req/s`** (`p50 / p99`) | **0.51 ms / 33.2 ms** (`99.8%` ok) | collapses (>155/s) | **10x+ open-loop** |
-| **Hard 512M / 1G / 2G / 4G RAM cap** (`MemorySwapMax=0`) | **74 / 93 / 134 / 341 req/s** (0 OOM) | OOM (<4G JVM) | **Runs in 512 MB** |
-| **Address** (Top-1 / norm House-1) | **97.50% / 97.07%** | 97.57% / 96.81% | **+0.26 pts house** |
-| **Global Prefix** (bias-less / country / 7 km bias, Top-5) | **60.48% / 71.34% / 91.27%** | 57.25% / — / — | **+3.23 pts bias-less** |
-| **Typo** (Top-1 / Top-5) | **64.67% / 77.32%** | 37.59% / 52.44% | **+24.9 pts Top-5** |
-| **Town / Town-Prefix** (Top-5) | **88.04% / 43.51%** | 84.67% / 38.97% | **+3.4 / +4.5 pts** |
+| **Disk (220-country planet)** | **11.21 GiB** (`1e-7` coords) | 92 GiB (`98.3 GB`) | **8.2x smaller** |
+| **Cold start ready** (evicted cache) | **0.103 s** (`0.12 s` @ 512M) | 4.22 s | **41x faster** |
+| **Peak RAM (`VmRSS` / own heap)** | **8.47 GiB / 90.4 MiB** | 29.46 GiB / 3.62 GiB | **41x less heap** |
+| **Peak16 throughput** (4 cores, no cache) | **3,353 req/s** (`3.4 ms` p50) | 154.5 req/s (`87.6 ms` p50) | **21.7x faster** |
+| **Open-loop `@1,500 req/s`** (`p50 / p99`) | **0.45 ms / 29.7 ms** (`99.8%` ok) | collapses (>155/s) | **10x+ open-loop** |
+| **Hard 512M / 1G / 2G / 4G RAM cap** (`MemorySwapMax=0`) | **71 / 88 / 135 / 293 req/s** (0 OOM) | OOM (<4G JVM) | **Runs in 512 MB** |
+| **Address** (Top-1 / Top-5 / norm House-1) | **98.30% / 99.20% / 98.03%** | 97.57% / 98.85% / 96.81% | **+1.22 pts house** |
+| **Global Prefix** (bias-less / country / 7 km bias, Top-5) | **62.41% / 72.44% / 91.89%** | 57.25% / — / — | **+5.16 pts bias-less** |
+| **Typo** (Top-1 / Top-5) | **65.70% / 78.08%** | 37.59% / 52.44% | **+25.6 pts Top-5** |
+| **Town / Town-Prefix** (Top-5) | **88.17% / 49.42%** | 84.67% / 38.97% | **+3.5 / +10.5 pts** |
 | **Miss false positives** (`n=364`) | **0.00%** | 0.00% | **0% FP** |
-| **Reverse 6,000** (`<=100m` / norm House-1 / speed) | **99.82% / 98.47% / 3,430 req/s** | 99.80% / 98.17% / 487 req/s | **7.0x faster** |
+| **Reverse 6,000** (`<=100m` / norm House-1 / speed) | **99.82% / 99.13% / 2,215 req/s** | 99.80% / 98.17% / 487 req/s | **+0.96 pts, 4.5x faster** |
 
 <p align="center"><img src="docs/img/planet-load.webp" alt="Tachyon whole planet throughput on 8 GB and 2 GB RAM caps, disk footprint, and 7,250 req/s overload burst" width="100%"></p>
 

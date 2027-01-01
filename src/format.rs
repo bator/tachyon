@@ -36,9 +36,11 @@ pub const V4_REV: u8 = 2;
 pub const V4_REV_MIN: u8 = 1;
 /// No offset: an entry without house OSM ids (`Ent::num_osm_off`).
 pub const NONE_OFF: u64 = u64::MAX;
-/// Coordinates are kept in units of 1e-5 degrees (about a metre).
+/// Default coordinate scale on legacy shards (`Meta::coord_scale == 0`): 1e-5 degrees (~1.1 m).
 pub const UNIT: f64 = 1e5;
-/// The grid's cells are this many units wide: 0.01 degrees, about a kilometre.
+/// High-precision coordinate scale written by new shards (`Meta::coord_scale == COORD_SCALE_E7`): 1e-7 degrees (~1.1 cm).
+pub const COORD_SCALE_E7: u32 = 10_000_000;
+/// Legacy grid cell width in 1e-5 degree units: 0.01 degrees (~1.1 km).
 pub const CELL: i32 = 1000;
 
 /// Wraps a longitudinal `0.01°` grid column index `cx` across the `±180°` antimeridian (`[-18000, 18000)`).
@@ -118,6 +120,9 @@ pub struct Hot {
     pub cold_at: u8,
 }
 fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
+fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 fn is_zero4(v: &[u8; 4]) -> bool {
@@ -304,6 +309,9 @@ pub struct Meta {
     /// optional extra `--name-langs` language codes stored in `Sec::LangNames` at codes `4..=14` (beyond built-in de=1, fr=2, it=3)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub name_langs: Vec<String>,
+    /// coordinate scale in units per degree (`0` on legacy shards -> `100_000`; new shards write `10_000_000`)
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub coord_scale: u32,
 }
 
 /* ------------------------------------------------------------------------------------------------ varints */
@@ -1035,11 +1043,13 @@ impl Ent<'_> {
         }
         n
     }
-    pub fn lon(&self) -> f64 {
-        self.x as f64 / UNIT
+    #[inline(always)]
+    pub fn lon(&self, unit: f64) -> f64 {
+        self.x as f64 / unit
     }
-    pub fn lat(&self) -> f64 {
-        self.y as f64 / UNIT
+    #[inline(always)]
+    pub fn lat(&self, unit: f64) -> f64 {
+        self.y as f64 / unit
     }
 }
 
@@ -1581,6 +1591,9 @@ impl Shard {
                 meta.rev
             ));
         }
+        if !matches!(meta.coord_scale, 0 | 100_000 | COORD_SCALE_E7) {
+            return Err(format!("{}: unsupported coordinate scale {}", path.display(), meta.coord_scale));
+        }
         let hot = if v4 { Layout::of(&meta.hot, meta.rev).map_err(|e| format!("{}: {e}", path.display()))? } else { Layout::default() };
         let prefetch = PrefetchMap::new(map.len());
         let shard = Shard { map, sec, meta, n_ents, n_words, v4, hot, ident, class_tiers: std::sync::OnceLock::new(), prefetch };
@@ -1935,7 +1948,8 @@ impl Shard {
         if keys.is_empty() {
             return;
         }
-        let (ox, oy) = (self.meta.origin[0].div_euclid(CELL), self.meta.origin[1].div_euclid(CELL));
+        let cell = self.cell_units();
+        let (ox, oy) = (self.meta.origin[0].div_euclid(cell), self.meta.origin[1].div_euclid(cell));
         let mut visited = 0usize;
         const MAX_VISITED: usize = 256;
         let mut advise_bucket = |i: usize, budget: &mut usize| -> bool {
@@ -2636,15 +2650,35 @@ impl Shard {
         }
         None
     }
+    /// Coordinate scale in integer units per degree (`100_000` on legacy shards, `10_000_000` on new shards).
+    #[inline(always)]
+    pub fn coord_scale(&self) -> u32 {
+        if self.meta.coord_scale == 0 {
+            100_000
+        } else {
+            self.meta.coord_scale
+        }
+    }
+    /// Coordinate scale as `f64` units per degree.
+    #[inline(always)]
+    pub fn unit(&self) -> f64 {
+        self.coord_scale() as f64
+    }
+    /// Spatial grid cell width in this shard's coordinate units (`0.01°`: `1_000` at 1e5, `100_000` at 1e7).
+    #[inline(always)]
+    pub fn cell_units(&self) -> i32 {
+        (self.coord_scale() / 100) as i32
+    }
     /// Hoisted view over this shard's spatial grid for ring and box scans without repeated section lookups.
     #[inline]
     pub fn grid_view(&self) -> GridView<'_> {
+        let cell = self.cell_units();
         GridView {
             keys: cast(self.s(Sec::GridKeys)),
             off: cast(self.s(Sec::GridOff)),
             data: self.s(Sec::GridData),
-            ox: self.meta.origin[0].div_euclid(CELL),
-            oy: self.meta.origin[1].div_euclid(CELL),
+            ox: self.meta.origin[0].div_euclid(cell),
+            oy: self.meta.origin[1].div_euclid(cell),
         }
     }
     /// The entries in the grid cell around a point (in units), most important first.

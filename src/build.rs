@@ -5,7 +5,8 @@
 //! entries and a search that cannot look at all of a common word's entries looks at the best ones.
 use crate::category;
 use crate::format::{
-    self, put, put_signed, Hot, Meta, Sec, SecWrite, Sections, Writer, CELL, ENT_BLOCK, HOT_BLOCK, NONE, PFX_KEY, PFX_MIN_WORDS, PFX_TOP,
+    self, put, put_signed, Hot, Meta, Sec, SecWrite, Sections, Writer, CELL, COORD_SCALE_E7, ENT_BLOCK, HOT_BLOCK, NONE, PFX_KEY,
+    PFX_MIN_WORDS, PFX_TOP,
 };
 use crate::text;
 use std::collections::{BTreeMap, BinaryHeap, HashMap};
@@ -854,8 +855,13 @@ impl Merge {
 fn e7(v: f64) -> i32 {
     (v * 1e7).round() as i32
 }
+/// Coordinate scale and 0.01° spatial grid cell width for newly built shards (1e-7 degrees ≈ 1.1 cm).
+const BUILD_COORD_SCALE: u32 = COORD_SCALE_E7;
+const BUILD_CELL: i32 = (BUILD_COORD_SCALE / 100) as i32;
+
+#[inline(always)]
 fn unit(v7: i32) -> i32 {
-    (v7 as f64 / 100.0).round() as i32
+    v7
 }
 fn km(ax: i32, ay: i32, bx: i32, by: i32) -> f64 {
     let lat = (ay as f64 / 1e7).to_radians();
@@ -2140,7 +2146,7 @@ impl Builder {
         }
         let synonyms_ref = &synonyms;
         self.name_states();
-        let zeros = self.cc == "cl";
+        let zeros = true;
         let strs = &self.n.strs;
         let classes = &self.n.classes;
 
@@ -2264,7 +2270,7 @@ impl Builder {
         // countries and all >= ~50 or suffixed numbers like `19b`, `10a`, `1/14`, `746`, `5891` in mega shards).
         // Zero binary format change (~1-2% disk size), O(1) Bloom-gated backward compatibility on older shards,
         // and turns prefix/address house scans from O(5000 streets) into O(3 exact streets).
-        const HN_POST_MAX: u32 = 12_288;
+        const HN_POST_MAX: u32 = 262_144;
         let is_cz_sk = matches!(self.cc.as_str(), "cz" | "sk");
         let mut hn_counts: HashMap<String, u32> = HashMap::new();
         if self.cc != "world" {
@@ -2460,8 +2466,8 @@ impl Builder {
         let maxima = [
             drafts.iter().map(|d| d.class as u64).max().unwrap_or(0),
             drafts.iter().map(|d| d.adm.wrapping_add(1) as u64).max().unwrap_or(0),
-            (x1 - x0) as u64,
-            (y1 - y0) as u64,
+            (x1 as i64 - x0 as i64) as u64,
+            (y1 as i64 - y0 as i64) as u64,
             tok.iter().map(|&t| t as u64).max().unwrap_or(0),
         ];
         let hot = if !v4 {
@@ -2484,13 +2490,19 @@ impl Builder {
             words: n_words as u64,
             strings: sorted.len() as u64,
             house_numbers,
-            bbox: [x0 as f64 / 1e5, y0 as f64 / 1e5, x1 as f64 / 1e5, y1 as f64 / 1e5],
+            bbox: [
+                x0 as f64 / BUILD_COORD_SCALE as f64,
+                y0 as f64 / BUILD_COORD_SCALE as f64,
+                x1 as f64 / BUILD_COORD_SCALE as f64,
+                y1 as f64 / BUILD_COORD_SCALE as f64,
+            ],
             origin: [x0, y0],
             countries: self.countries.clone(),
             hot,
             rev: if v4 { rev } else { 0 },
             synonyms,
             name_langs: self.name_langs.clone(),
+            coord_scale: BUILD_COORD_SCALE,
         };
         struct TempGuard(Option<std::path::PathBuf>);
         impl Drop for TempGuard {
@@ -2668,8 +2680,8 @@ impl Builder {
                             buf.extend_from_slice(rest.as_bytes());
                         }
                         let (ux, uy) = (unit(*x), unit(*y));
-                        put_signed((ux - px) as i64, &mut buf);
-                        put_signed((uy - py) as i64, &mut buf);
+                        put_signed(ux as i64 - px as i64, &mut buf);
+                        put_signed(uy as i64 - py as i64, &mut buf);
                         (px, py) = (ux, uy);
                     }
                     w.write(&buf)?;
@@ -2684,9 +2696,13 @@ impl Builder {
                     let mut cold: Vec<u8> = Vec::new();
                     let mut cold_at: Vec<u32> = Vec::with_capacity(n);
                     let put_ext = |e: [i32; 4], x: i32, y: i32, out: &mut Vec<u8>| {
-                        let rest = [(e[1] - y).max(0) as u64, (e[2] - x).max(0) as u64, (y - e[3]).max(0) as u64];
+                        let rest = [
+                            (e[1] as i64 - y as i64).max(0) as u64,
+                            (e[2] as i64 - x as i64).max(0) as u64,
+                            (y as i64 - e[3] as i64).max(0) as u64,
+                        ];
                         let any = rest.iter().any(|&v| v != 0);
-                        put(((x - e[0]).max(0) as u64) << 1 | u64::from(any), out);
+                        put(((x as i64 - e[0] as i64).max(0) as u64) << 1 | u64::from(any), out);
                         if any {
                             rest.iter().for_each(|&v| put(v, out));
                         }
@@ -2826,8 +2842,8 @@ impl Builder {
                                 c[3] as u32,
                                 d.class,
                                 d.adm.wrapping_add(1),
-                                (unit(d.x) - x0) as u32,
-                                (unit(d.y) - y0) as u32,
+                                (unit(d.x) as i64 - x0 as i64) as u32,
+                                (unit(d.y) as i64 - y0 as i64) as u32,
                                 word_at[i - first],
                                 cold_at[i],
                             ];
@@ -2882,8 +2898,8 @@ impl Builder {
                     put(d.adm as u64 + 1, &mut rec);
                     put(opt(d.postcode), &mut rec);
                     let (x, y) = (unit(d.x), unit(d.y));
-                    put((x - x0) as u64, &mut rec);
-                    put((y - y0) as u64, &mut rec);
+                    put((x as i64 - x0 as i64) as u64, &mut rec);
+                    put((y as i64 - y0 as i64) as u64, &mut rec);
                     rec.push((d.imp.clamp(0.0, 1.0) * 255.0).round() as u8);
                     rec.push(d.rank);
                     if flags & format::F_OSM != 0 {
@@ -2892,10 +2908,10 @@ impl Builder {
                     }
                     if flags & format::F_EXT != 0 {
                         let e = d.ext.map(unit);
-                        put((x - e[0]).max(0) as u64, &mut rec);
-                        put((e[1] - y).max(0) as u64, &mut rec);
-                        put((e[2] - x).max(0) as u64, &mut rec);
-                        put((y - e[3]).max(0) as u64, &mut rec);
+                        put((x as i64 - e[0] as i64).max(0) as u64, &mut rec);
+                        put((e[1] as i64 - y as i64).max(0) as u64, &mut rec);
+                        put((e[2] as i64 - x as i64).max(0) as u64, &mut rec);
+                        put((y as i64 - e[3] as i64).max(0) as u64, &mut rec);
                     }
                     if flags & format::F_EN != 0 {
                         put(sid[d.name_en as usize] as u64, &mut rec);
@@ -3057,12 +3073,12 @@ impl Builder {
                 let mut buf: Vec<u8> = Vec::new();
                 // the grid: the entries of every cell of about a kilometre, in rank order; streets with polylines are
                 // placed in every cell their line crosses so reverse lookup finds long streets everywhere along them
-                let (ox_cell, oy_cell) = (x0.div_euclid(CELL), y0.div_euclid(CELL));
+                let (ox_cell, oy_cell) = (x0.div_euclid(BUILD_CELL), y0.div_euclid(BUILD_CELL));
                 let mut cells: Vec<(u32, u32)> = Vec::with_capacity(n + n / 4);
                 for (i, d) in drafts.iter().enumerate() {
                     let push_cell = |ux: i32, uy: i32, cells: &mut Vec<(u32, u32)>| {
-                        let cx = (ux.div_euclid(CELL) - ox_cell).clamp(0, 65535) as u32;
-                        let cy = (uy.div_euclid(CELL) - oy_cell).clamp(0, 65535) as u32;
+                        let cx = (ux.div_euclid(BUILD_CELL) - ox_cell).clamp(0, 65535) as u32;
+                        let cy = (uy.div_euclid(BUILD_CELL) - oy_cell).clamp(0, 65535) as u32;
                         cells.push((cx << 16 | cy, i as u32));
                     };
                     push_cell(unit(d.x), unit(d.y), &mut cells);
@@ -3071,9 +3087,9 @@ impl Builder {
                     }
                     for line in &d.lines {
                         for seg in line.windows(2) {
-                            let (ax, ay) = (seg[0].0 as i64, seg[0].1 as i64);
-                            let (bx, by) = (seg[1].0 as i64, seg[1].1 as i64);
-                            let steps = ((bx - ax).abs().max((by - ay).abs()) / (CELL as i64 / 2)).clamp(1, 64);
+                            let (ax, ay) = (seg[0].0 as i64 * 100, seg[0].1 as i64 * 100);
+                            let (bx, by) = (seg[1].0 as i64 * 100, seg[1].1 as i64 * 100);
+                            let steps = ((bx - ax).abs().max((by - ay).abs()) / (BUILD_CELL as i64 / 2)).clamp(1, 64);
                             for s in 0..=steps {
                                 let ux = (ax + (bx - ax) * s / steps) as i32;
                                 let uy = (ay + (by - ay) * s / steps) as i32;
@@ -3261,9 +3277,10 @@ impl Builder {
                         for line in &d.lines {
                             put(line.len() as u64, &mut buf);
                             let (mut px, mut py) = (ex, ey);
-                            for &(ux, uy) in line {
-                                put_signed((ux - px) as i64, &mut buf);
-                                put_signed((uy - py) as i64, &mut buf);
+                            for &(lx, ly) in line {
+                                let (ux, uy) = (lx.saturating_mul(100), ly.saturating_mul(100));
+                                put_signed(ux as i64 - px as i64, &mut buf);
+                                put_signed(uy as i64 - py as i64, &mut buf);
                                 (px, py) = (ux, uy);
                             }
                         }

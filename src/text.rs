@@ -1700,6 +1700,10 @@ pub struct Parsed {
     pub num_at: Option<usize>,
     /// a house number stands before the first comma: the street comes first ("Dol 8, Stari trg ob Kolpi")
     pub house_before_comma: bool,
+    /// a number appeared before the first comma alongside text (including 4-digit houses like "Uruguay 4502, Salto")
+    pub has_pre_comma_num: bool,
+    /// bitmask of `nums[k]` indices (for `k < 32`) that appeared after the first comma
+    pub num_after_comma_mask: u32,
     /// true when a two-token leading bare number + street-kind query (`"100 avenue"`, `"52 st"`) was kept in
     /// `text` as a potential English numbered street, leaving it ambiguous with `<housenumber> <street_type>`
     /// during live autocomplete (#80)
@@ -3135,6 +3139,180 @@ fn is_block_suffix(t: &str) -> bool {
     tail.is_empty() || (tail.len() == 1 && tail[0].is_ascii_alphabetic())
 }
 
+/// Strips tight comma-chained secondary house numbers like `"Doctor Martín C. Martínez 1675,1675 BIS, Montevideo"`
+/// or `"Calle Foo 2645,2647,2645 BIS, Montevideo"` down to the primary house number (`1675`, `2645`) while leaving
+/// decimal coordinate pairs (`"52.52,13.40"`) and normal comma-separated segments untouched.
+fn strip_tight_multi_housenumbers(q: &str) -> std::borrow::Cow<'_, str> {
+    let b = q.as_bytes();
+    let mut trigger = false;
+    for i in 1..b.len().saturating_sub(1) {
+        if b[i] == b',' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit() {
+            trigger = true;
+            break;
+        }
+    }
+    if !trigger {
+        return std::borrow::Cow::Borrowed(q);
+    }
+    let mut out = String::with_capacity(q.len());
+    let mut i = 0usize;
+    let mut saw_alpha = false;
+    let mut changed = false;
+    while i < b.len() {
+        if b[i].is_ascii_alphabetic() || b[i] >= 0x80 {
+            saw_alpha = true;
+        }
+        if saw_alpha && i > 0 && i + 1 < b.len() && b[i] == b',' && b[i - 1].is_ascii_digit() && b[i + 1].is_ascii_digit() {
+            // Ensure the preceding token is an integer house number, not a decimal coordinate (`52.52,13.40`).
+            let mut k = i - 1;
+            while k > 0 && b[k - 1].is_ascii_digit() {
+                k -= 1;
+            }
+            if k == 0 || b[k - 1] != b'.' {
+                let first_num: Option<u32> = q[k..i].parse().ok();
+                // Consume one or more tight `,1675` / `,1675 BIS` / `,2647` secondary house numbers up to the next
+                // `, ` (space after comma) or end of string. Reject postcodes (`12,10115`, `12,90210 CA`,
+                // `10,1012 NX`, `10,00-001`, `10,01310-100`) by capping secondary leading digits to <= 4,
+                // rejecting hyphenated `NN-NNN+` patterns, allowing at most one `bis`/`ter`/`quater` or single-letter
+                // suffix, and requiring either >= 2 chained numbers or numeric proximity (`|n2 - n1| <= 10`).
+                let mut j = i;
+                let mut valid = true;
+                let mut count = 0usize;
+                let mut close_to_first = false;
+                while j < b.len() && b[j] == b',' && j + 1 < b.len() && b[j + 1].is_ascii_digit() {
+                    let d_start = j + 1;
+                    let mut p = d_start;
+                    while p < b.len() && b[p].is_ascii_digit() {
+                        p += 1;
+                    }
+                    let d_len = p - d_start;
+                    if d_len == 0 || d_len > 4 {
+                        valid = false;
+                        break;
+                    }
+                    if let (Some(n1), Ok(n2)) = (first_num, q[d_start..p].parse::<u32>()) {
+                        if n1.abs_diff(n2) <= 10 {
+                            close_to_first = true;
+                        }
+                    }
+                    let mut space_suffixes = 0u8;
+                    while p < b.len() && b[p] != b',' {
+                        if b[p] == b' ' {
+                            if space_suffixes >= 1 {
+                                valid = false;
+                                break;
+                            }
+                            let rest = &q[p + 1..];
+                            let tok = rest.split(|c: char| c == ',' || c.is_whitespace()).next().unwrap_or("");
+                            if tok.eq_ignore_ascii_case("bis")
+                                || tok.eq_ignore_ascii_case("ter")
+                                || tok.eq_ignore_ascii_case("quater")
+                                || (tok.len() == 1 && tok.as_bytes()[0].is_ascii_alphabetic())
+                            {
+                                p += 1 + tok.len();
+                                space_suffixes += 1;
+                                continue;
+                            }
+                            valid = false;
+                            break;
+                        }
+                        if b[p] == b'-' {
+                            // Reject hyphenated postcodes (`00-001`, `100-0001`, `01310-100`).
+                            let mut h = p + 1;
+                            while h < b.len() && b[h].is_ascii_digit() {
+                                h += 1;
+                            }
+                            if h - (p + 1) >= 3 {
+                                valid = false;
+                                break;
+                            }
+                            p += 1;
+                        } else if b[p].is_ascii_alphanumeric() || b[p] == b'/' {
+                            p += 1;
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if !valid {
+                        break;
+                    }
+                    count += 1;
+                    j = p;
+                }
+                if valid
+                    && count > 0
+                    && (count >= 2 || close_to_first)
+                    && j > i
+                    && (j == b.len() || (b[j] == b',' && b.get(j + 1).is_some_and(|c| c.is_ascii_whitespace())))
+                {
+                    i = j;
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = q[i..].chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(q)
+    }
+}
+
+/// General-purpose lexical alternates not covered by orthographic folding:
+/// English `territory`/`territories`, Malay `kampung`/`kampong`, and BGN/PCGN vs ISO Cyrillic romanization
+/// suffixes (`-oye` -> `-oe`, `-iye` -> `-ie`, `-iya` -> `-ia`).
+pub fn lexical_alt(w: &str) -> Option<String> {
+    match w {
+        "territory" => return Some("territories".to_string()),
+        "territories" => return Some("territory".to_string()),
+        "kampong" => return Some("kampung".to_string()),
+        "kampung" => return Some("kampong".to_string()),
+        _ => {}
+    }
+    if w.is_ascii() && w.len() >= 6 && (w.ends_with("oye") || w.ends_with("iye") || w.ends_with("iya")) {
+        let mut alt = String::with_capacity(w.len() - 1);
+        alt.push_str(&w[..w.len() - 2]);
+        alt.push(w.as_bytes()[w.len() - 1] as char);
+        return Some(alt);
+    }
+    None
+}
+
+/// Whether `t` is a simple fractional house-number suffix (`1/2`, `1/4`, `3/4`, `1/5`, `1/3`).
+fn is_simple_fraction(t: &str) -> bool {
+    let Some((a, b)) = t.split_once('/') else { return false };
+    (1..=2).contains(&a.len())
+        && (1..=2).contains(&b.len())
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && b.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Whether a middle comma segment (after a house number already appeared in segment 0) is purely a Korean
+/// floor/unit annotation like `"2층"`, `"B1층"`, `"B165호 (용두동, ...)"`.
+fn is_korean_floor_unit_seg(seg: &str) -> bool {
+    let s = seg.trim();
+    if s.is_empty() {
+        return false;
+    }
+    let first = s.split_whitespace().next().unwrap_or("");
+    let head = first.trim_matches(|c: char| !c.is_alphanumeric());
+    if let Some(stem) = head.strip_suffix('층').or_else(|| head.strip_suffix('호')) {
+        let tail = s[first.len()..].trim_start();
+        !stem.is_empty()
+            && stem.len() <= 6
+            && stem.bytes().any(|b| b.is_ascii_digit())
+            && stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (tail.is_empty() || tail.starts_with('('))
+    } else {
+        false
+    }
+}
+
 pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     // "1.mája 12" is the street "1. mája" and the house 12, not the house 1 (Slovak, Czech, German date names)
     let spaced;
@@ -3144,6 +3322,8 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     } else {
         q
     };
+    let tight_clean = strip_tight_multi_housenumbers(q);
+    let q = tight_clean.as_ref();
     let q = normalize_numbers_cow(q);
     let q = strip_leading_district_prefix(&q);
     let apart;
@@ -3186,6 +3366,10 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     for (seg_no, raw_seg) in q.split_inclusive([',', ';']).enumerate() {
         let ends_comma = raw_seg.ends_with(',');
         let seg = raw_seg.trim_end_matches([',', ';']);
+        if seg_no > 0 && ends_comma && (out.house_before_comma || out.has_pre_comma_num) && is_korean_floor_unit_seg(seg) {
+            continue;
+        }
+        let seg_nums_start = out.nums.len();
         let tokens: Vec<&str> = seg.split_whitespace().collect();
         let mut attach_letter = false;
         let mut attach_block = false;
@@ -3544,15 +3728,67 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 }
                 PostcodeMode::Africa => {}
             }
-            // "2 bis", "17 ter": a house of its own beside number 2, as the shard stores it ("2bis")
+            // "2 bis", "17 ter", "900 bis": a house of its own beside number 2, as the shard stores it ("2bis", "900bis").
+            // Do not swallow "bis"/"ter"/"quater" when another numeric house number immediately follows (e.g.
+            // `"Cortada 34 bis 1338, Las Parejas"`, where `"34 bis"` is part of the street name and `1338` is the house).
+            // Also attach simple fractional house suffixes ("20 1/5", "12 1/2") when immediately following a house number.
             let numbered_twice = ["bis", "ter", "quater"].iter().any(|b| t.eq_ignore_ascii_case(b));
-            if attach_letter && numbered_twice && mode == PostcodeMode::Fr {
+            let next_starts_digit = next.is_some_and(|n| n.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            if attach_letter
+                && ((numbered_twice
+                    && !next_starts_digit
+                    && (mode == PostcodeMode::Fr || mode == PostcodeMode::Ar || (seg_has_text && mode == PostcodeMode::Default)))
+                    || (is_simple_fraction(t) && !next.is_some_and(|n| n.starts_with(char::is_alphabetic))))
+            {
                 if let Some((num, _)) = out.nums.last_mut() {
                     num.push_str(&crate::build::norm_num(t));
                 }
                 attach_letter = false;
                 attach_block = false;
                 continue;
+            }
+            // Trailing alphanumeric building/block suffix right after a numeric house number before a comma
+            // (e.g. `"Drumul Dealu Bradului 87 D7, București"`): record `"87d7"` as an optional exact unit match
+            // while keeping bare `"87"` in `nums` so streets without the block code still match `"87"`.
+            if attach_letter
+                && seg_has_text
+                && out.comma_at.is_none()
+                && ends_comma
+                && idx + 1 == tokens.len()
+                && idx >= 2
+                && out.unit.is_none()
+                && !is_road_word(tokens[idx - 2])
+                && out.nums.last().is_some_and(|(n, d)| *d > 0 && *d == n.len() && *d <= 4)
+            {
+                let b = t.as_bytes();
+                if (2..=3).contains(&b.len()) && b[0].is_ascii_alphabetic() && b[1..].iter().all(u8::is_ascii_digit) {
+                    if let Some((house, _)) = out.nums.last() {
+                        out.unit = Some((house.clone(), format!("{house}{}", t.to_ascii_lowercase())));
+                    }
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+            }
+            // Letter-dash-digit (`E-20`, `D-5`) and Asia letter-digit (`B123`, `L92`) trailing house numbers right
+            // before a comma after a street name (`"Pasaje Reimu E-20, Puerto Varas"`, `"Block 10 B123, Karachi"`),
+            // never matching highway/route designations (`"Route A1"`, `"Autobahn A-2"`).
+            if seg_has_text && out.comma_at.is_none() && ends_comma && idx + 1 == tokens.len() && idx >= 1 && !is_road_word(tokens[idx - 1])
+            {
+                let b = t.as_bytes();
+                let letter_dash_num =
+                    b.len() >= 3 && b.len() <= 5 && b[0].is_ascii_alphabetic() && b[1] == b'-' && b[2..].iter().all(u8::is_ascii_digit);
+                let asia_letter_num = mode == PostcodeMode::Asia
+                    && b.len() >= 3
+                    && b.len() <= 4
+                    && b[0].is_ascii_alphabetic()
+                    && b[1..].iter().all(u8::is_ascii_digit);
+                if letter_dash_num || asia_letter_num {
+                    out.nums.push((crate::build::norm_num(t), 0));
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
             }
             // Building / block suffixes immediately after a house number ("11 k-56", "20 k-8", "8 k-34",
             // "11A k-2", or spaced "11 k 56" / "11 k. 56") attach onto the house number so they match the
@@ -3846,6 +4082,16 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             out.text.push(' ');
             seg_has_text = true;
         }
+        if out.comma_at.is_some() {
+            for (k, &(_, lead)) in out.nums.iter().enumerate().take(32).skip(seg_nums_start) {
+                // Keep standalone `, <house>,` segments (`"Graben, 5, Wien"`, `"Broadway, 1200, New York"`)
+                // associated with the pre-comma street, while keeping text-bearing post-comma segments
+                // (`"Wien, Graben 5"`, `"Wien, 5 Graben"`) and 5+ digit postcodes marked post-comma.
+                if seg_has_text || lead >= 5 {
+                    out.num_after_comma_mask |= 1u32 << k;
+                }
+            }
+        }
         if ends_comma && out.comma_at.is_none() {
             out.comma_at = Some(out.text.len());
             // (four bare digits may be a postcode, "1160/12" is a house)
@@ -3855,6 +4101,11 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 _ => is_text(q),
             };
             out.house_before_comma = out.nums.iter().any(is_house);
+            let trailing_pre_num = tokens.last().is_some_and(|lt| lt.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            // Only accept 4-digit trailing numbers here (not 5+ digit postcodes like `"Berlin 10115, ..."`);
+            // `search.rs` additionally requires no post-comma number so `"Wien 1010, Graben 5"` is never inverted.
+            out.has_pre_comma_num =
+                seg_has_text && (out.house_before_comma || (trailing_pre_num && out.nums.iter().any(|(_, lead)| *lead == 4)));
         }
     }
     if out.text.ends_with(' ') {

@@ -5,7 +5,7 @@
 //! its own house numbers may stand in the query word for word.
 
 use crate::build::num_chars;
-use crate::format::{Ent, Num, Shard, NONE, UNIT};
+use crate::format::{Ent, Num, Shard, NONE};
 
 /// Upper bound on normalized query characters inspected by `Typed` so long adversarial inputs stay bounded.
 const MAX_TYPED_CHARS: usize = 200;
@@ -207,6 +207,7 @@ impl Typed {
         let mut num_buf: Vec<char> = Vec::with_capacity(24);
         let mut best: Option<(u32, i32, i32, usize)> = None;
         let mut scanned = 0u32;
+        let unit = s.unit();
         s.nums(e, |i, h| {
             scanned += 1;
             if scanned > MAX_STORED_SCAN {
@@ -219,7 +220,7 @@ impl Typed {
             if h.n == u32::MAX && !h.rest.chars().any(char::is_numeric) {
                 return true;
             }
-            if bbox.is_some_and(|b| !crate::world::bbox_contains(b, h.x as f64 / UNIT, h.y as f64 / UNIT)) {
+            if bbox.is_some_and(|b| !crate::world::bbox_contains(b, h.x as f64 / unit, h.y as f64 / unit)) {
                 return true;
             }
             push_norm_num(&h, &mut num_buf);

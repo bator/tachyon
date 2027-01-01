@@ -11,7 +11,7 @@
 //! word numbers alone, never by its text; entries are numbered by rank, so a word too common to gather in full
 //! gives its most important entries first, and the entries around the map's centre cell by cell.
 use crate::build::norm_num;
-use crate::format::{Masks, Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
+use crate::format::{Masks, Shard, ATYPE, NONE, PFX_MIN_WORDS};
 use crate::memo::{Key, Memo};
 use crate::scan;
 use crate::stage::{self, Stage};
@@ -375,8 +375,8 @@ impl std::ops::Deref for Ex {
 /// (below 0.999) from 10, blended between.
 fn prefix_score(typed: f32, len: f32) -> f32 {
     let r = typed / len;
-    let short = 0.55 + 0.4 * r;
-    let long = 0.85 + 0.12 * r;
+    let short = 0.72 + 0.25 * r;
+    let long = 0.88 + 0.10 * r;
     let t = ((typed - 5.0) / 5.0).clamp(0.0, 1.0);
     short + t * (long - short)
 }
@@ -469,6 +469,11 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
     let uk_alt = text::uk_latin_to_translit(w, langs);
     if let Some(ref alt) = uk_alt {
         if let Some(i) = dict.find(alt) {
+            x.ids.push((i, 0.99));
+        }
+    }
+    if let Some(alt) = text::lexical_alt(w) {
+        if let Some(i) = dict.find(&alt) {
             x.ids.push((i, 0.99));
         }
     }
@@ -638,7 +643,8 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
 
 /// The entries of a set that lie around a point: cell by cell outwards until there are enough.
 fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cap: usize, cands: &mut Vec<u32>) {
-    let (cx, cy) = (crate::format::wrap_grid_x(((lon * UNIT) as i32).div_euclid(CELL)), ((lat * UNIT) as i32).div_euclid(CELL));
+    let (unit, cell) = (s.unit(), s.cell_units());
+    let (cx, cy) = (crate::format::wrap_grid_x(((lon * unit) as i32).div_euclid(cell)), ((lat * unit) as i32).div_euclid(cell));
     let grid = s.grid_view();
     let start = cands.len();
     grid.cell(cx, cy, |id| {
@@ -684,7 +690,8 @@ fn around_mega(
     cap: usize,
     cands: &mut Vec<u32>,
 ) {
-    let (cx, cy) = (crate::format::wrap_grid_x(((lon * UNIT) as i32).div_euclid(CELL)), ((lat * UNIT) as i32).div_euclid(CELL));
+    let (unit, cell) = (s.unit(), s.cell_units());
+    let (cx, cy) = (crate::format::wrap_grid_x(((lon * unit) as i32).div_euclid(cell)), ((lat * unit) as i32).div_euclid(cell));
     let grid = s.grid_view();
     set.clear();
     let mut cell_ids = 0usize;
@@ -727,10 +734,11 @@ fn around_mega(
 /// entries up to a cap if `set` overflowed on a tiny box); for larger boxes, fall back to `around`
 /// at the map centre or box centre.
 fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, complete: bool, cands: &mut Vec<u32>) {
-    let x0 = ((b[0] * UNIT).floor() as i32).div_euclid(CELL);
-    let x1 = ((b[2] * UNIT).ceil() as i32).div_euclid(CELL);
-    let y0 = ((b[1] * UNIT).floor() as i32).div_euclid(CELL);
-    let y1 = ((b[3] * UNIT).ceil() as i32).div_euclid(CELL);
+    let (unit, cell) = (s.unit(), s.cell_units());
+    let x0 = ((b[0] * unit).floor() as i32).div_euclid(cell);
+    let x1 = ((b[2] * unit).ceil() as i32).div_euclid(cell);
+    let y0 = ((b[1] * unit).floor() as i32).div_euclid(cell);
+    let y1 = ((b[3] * unit).ceil() as i32).div_euclid(cell);
     let wraps = b[0] > b[2];
     let nx = if wraps { (18_000 - x0).max(0) as u64 + (x1 - (-18_000) + 1).max(0) as u64 } else { (x1 - x0 + 1).max(0) as u64 };
     let ny = (y1 - y0 + 1).max(0) as u64;
@@ -1340,10 +1348,12 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
     };
     let mut out = search_shard_read(s, shard, p, memo, pass);
     let Some(first) = out.0.first() else { return strip(out) };
-    if (first.flags & HF_EXACT_HOUSE) != 0
-        || !p.q.contains(|c: char| c.is_numeric())
-        || p.filter.as_deref().is_some_and(|f| !f.allows_house_number())
-    {
+    if !p.q.contains(|c: char| c.is_numeric()) || p.filter.as_deref().is_some_and(|f| !f.allows_house_number()) {
+        return strip(out);
+    }
+    let typed = crate::stored::Typed::new(&p.q);
+    let already_exact = (first.flags & HF_EXACT_HOUSE) != 0;
+    if already_exact && !typed.has_label() {
         return strip(out);
     }
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
@@ -1362,13 +1372,14 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
             is_country_pc.then(|| crate::build::num_chars(q).collect())
         })
         .collect();
-    let typed = crate::stored::Typed::new(&p.q);
-    let improve = |hits: &mut Vec<RankedHit>, skip_ents: &[u32]| {
+    let improve = |hits: &mut Vec<RankedHit>, skip_ents: &[u32], upgrade_exact: bool| {
         let mut any = false;
-        for r in hits.iter_mut().take(STORED_LIMIT) {
+        let scan_lim = if upgrade_exact { hits.len().min(5) } else { STORED_LIMIT };
+        for r in hits.iter_mut().take(scan_lim) {
             if r.hit.interp != 0
                 || (r.flags & HF_ALLOW_STORED) == 0
-                || (r.flags & (HF_EXACT_HOUSE | HF_PC_MISMATCH)) != 0
+                || (r.flags & HF_PC_MISMATCH) != 0
+                || (!upgrade_exact && (r.flags & HF_EXACT_HOUSE) != 0)
                 || skip_ents.contains(&r.hit.ent)
             {
                 continue;
@@ -1379,7 +1390,13 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
                 continue;
             }
             // (a house that only begins with the number has 0.8 of the 1.2 already; damp on typo streets)
-            let raw = if r.hit.num == NONE { 1.2 } else { 0.4 };
+            let raw = if r.hit.num == NONE {
+                1.2
+            } else if (r.flags & HF_EXACT_HOUSE) != 0 {
+                0.25
+            } else {
+                0.4
+            };
             r.hit.score += if (r.flags & HF_TYPO_DAMP) != 0 { raw * 0.4 } else { raw };
             (r.hit.num, r.hit.x, r.hit.y) = (num, x, y);
             r.flags |= HF_EXACT_HOUSE;
@@ -1390,10 +1407,16 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
         }
         any
     };
-    if !improve(&mut out.0, &[]) && typed.has_label() && out.0.len() >= p.limit && p.limit < STORED_LIMIT {
+    if !improve(&mut out.0, &[], already_exact)
+        && !already_exact
+        && (p.typos || p.q.contains(','))
+        && typed.has_label()
+        && out.0.len() >= p.limit
+        && p.limit < STORED_LIMIT
+    {
         let checked_ents: Vec<u32> = out.0.iter().map(|r| r.hit.ent).collect();
         let mut more = search_shard_read(s, shard, &Query { limit: STORED_LIMIT, ..p.clone() }, memo, pass);
-        if improve(&mut more.0, &checked_ents) {
+        if improve(&mut more.0, &checked_ents, false) {
             more.0.truncate(p.limit);
             return strip(more);
         }
@@ -1675,12 +1698,15 @@ fn search_shard_as(
             return (hits, full, false, !p.typos);
         } else if words.len() == 1 && p.typos && p.limit > 0 && pass != SearchPass::Pass2 {
             // Single-word exact/prefix-first fast path: avoids scanning `DictMask`/`DictPairs`/`DictData` for
-            // typos on every correctly-spelled city/town, live town-prefix (`"Arat"`, `"Toky"`), or exact
-            // house-numbered street query (`"85 Fairfield"`), while still running typos for unknown words
-            // (`"Lndon"`), short hamlet collisions (`"Pris"`), and non-settlement street typos (`"Stefansplatz"`).
+            // typos on correctly-spelled cities/towns, live town-prefixes (`"Arat"`, `"Gost"`, `"Toky"`), or exact
+            // house-numbered street queries (`"85 Fairfield"`), while still running typos for unknown words
+            // (`"Lndon"`) and non-settlement street typos (`"Stefansplatz"`).
+            // For live prefixes under 6 characters (`"Arat"`, `"Gost"`, `"Ashai"`, `"Avar"`), never let unrelated
+            // whole-word typos override real prefix settlement matches; from 6+ characters on (`"Dresdne"`,
+            // `"Cincinatti"`), only let a famous settlement (`imp >= 140`) replace a pure prefix hit.
             let w0 = words[0];
             let w0_chars = w0.chars().count();
-            if w0_chars >= 4 {
+            if w0_chars >= 3 {
                 let dict = s.dict();
                 let is_exact = dict.find(w0).is_some();
                 let is_live_pfx = !is_exact && last_text && !trailing_ws && {
@@ -1689,32 +1715,35 @@ fn search_shard_as(
                 };
                 if is_exact || is_live_pfx {
                     let (hits, full, _) = run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, false, false, None, sc, memo);
-                    if full {
+                    if full && !hits.is_empty() {
                         let hv = s.hot_view();
                         let ent_of = |id: u32| match &hv {
                             Some(h) => h.ent_hot(id, None).0,
                             None => s.ent(id),
                         };
+                        let strong_settlements = hits
+                            .iter()
+                            .take(5)
+                            .filter(|h| {
+                                let ent = ent_of(h.hit.ent);
+                                ent.kind == 0 && ent.imp >= 40
+                            })
+                            .count();
                         let definitive = if !nums.is_empty() {
                             p.lon.is_none() && hits.first().is_some_and(|h| h.hit.is_street_house() && (h.flags & HF_PC_MISMATCH) == 0)
+                        } else if last_text && !trailing_ws && w0_chars < 6 && s.meta.cc == "world" {
+                            // Short global live prefix on `world.idx` (`"Arat"`, `"Gost"`): keep prefix settlement
+                            // matches without scanning 8 shards for unrelated whole-word typos.
+                            hits.len() >= p.limit.clamp(1, 3) || hits.iter().take(5).any(|h| ent_of(h.hit.ent).kind == 0)
                         } else if is_exact {
-                            hits.first().is_some_and(|h| {
-                                h.hit.score >= 5.2 && {
-                                    let ent = ent_of(h.hit.ent);
-                                    ent.kind == 0 && (ent.imp >= 64 || (w0_chars >= 6 && ent.imp >= 25))
-                                }
-                            })
-                        } else {
-                            // Live prefix without exact match: short-circuit only on a major settlement hit or
-                            // >= 3 real settlements so accidental 1-village typo collisions still get typo scans.
-                            let strong_settlements = hits
-                                .iter()
-                                .take(5)
-                                .filter(|h| {
-                                    let ent = ent_of(h.hit.ent);
-                                    ent.kind == 0 && ent.imp >= 40
+                            strong_settlements >= p.limit.clamp(1, 3)
+                                || hits.first().is_some_and(|h| {
+                                    h.hit.score >= 5.2 && {
+                                        let ent = ent_of(h.hit.ent);
+                                        ent.kind == 0 && (ent.imp >= 64 || (w0_chars >= 6 && ent.imp >= 25))
+                                    }
                                 })
-                                .count();
+                        } else {
                             strong_settlements >= p.limit.clamp(1, 3)
                                 || hits.first().is_some_and(|h| {
                                     let ent = ent_of(h.hit.ent);
@@ -1722,6 +1751,20 @@ fn search_shard_as(
                                 })
                         };
                         if definitive {
+                            return (hits, true, true, true);
+                        }
+                        // For >= 6-char pure live prefixes that fell through (`"Dresdne"`, `"Sandav"`), try typos
+                        // but keep the prefix hits unless the top typo hit is a genuinely famous place (`imp >= 140`).
+                        if nums.is_empty() && is_live_pfx && w0_chars >= 6 {
+                            let (thits, tfull, _) =
+                                run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, true, false, None, sc, memo);
+                            let famous_typo = thits.first().is_some_and(|h| {
+                                let ent = ent_of(h.hit.ent);
+                                ent.kind == 0 && ent.imp >= 140
+                            });
+                            if famous_typo {
+                                return (thits, tfull, false, true);
+                            }
                             return (hits, true, true, true);
                         }
                     }
@@ -1755,15 +1798,74 @@ fn search_shard_as(
                 }
             }
         }
-        if pass != SearchPass::NoPartial && !full && !kind_full && !nums.is_empty() && words.len() >= MIN_WORDS_TO_LEAVE_OUT {
-            let cjk = words.iter().any(|w| w.chars().any(text::is_ngram_script));
-            if !(cjk && !hits.is_empty()) {
-                let partial = without_words(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, sc, memo);
-                if hits.is_empty() {
-                    hits = partial;
-                } else if !partial.is_empty() {
-                    merge_split_hits(&mut hits, partial, p.limit);
+        if pass != SearchPass::NoPartial && !full && !kind_full && nums.is_empty() && words.len() >= 2 {
+            // Generic place-type suffix dropping on town queries without numbers (`"Agana Heights Village, Guam"`,
+            // `"Dieppe Bay Town, Saint Kitts and Nevis"`): drop a trailing place-type suffix word before a comma or
+            // at the end when the full query found no exact match.
+            let is_place_suffix = |w: &str| {
+                matches!(
+                    w,
+                    "village"
+                        | "town"
+                        | "city"
+                        | "hamlet"
+                        | "borough"
+                        | "parish"
+                        | "municipality"
+                        | "township"
+                        | "settlement"
+                        | "cdp"
+                        | "shahri"
+                )
+            };
+            let mut kept: Vec<&str> = Vec::with_capacity(words.len());
+            let mut smask = 0u32;
+            let mut dropped = 0usize;
+            let mut dropped_last = false;
+            for (i, &w) in words.iter().enumerate() {
+                let at_end = i + 1 == words.len()
+                    || (i + 1 < 32 && (after_comma_mask & (1 << (i + 1))) != 0 && (i >= 32 || (after_comma_mask & (1 << i)) == 0));
+                if i > 0 && at_end && (i >= 32 || (after_comma_mask & (1 << i)) == 0) && is_place_suffix(w) {
+                    dropped += 1;
+                    if i + 1 == words.len() {
+                        dropped_last = true;
+                    }
+                    continue;
                 }
+                if i < 32 && (after_comma_mask & (1 << i)) != 0 && kept.len() < 32 {
+                    smask |= 1 << kept.len();
+                }
+                kept.push(w);
+            }
+            if dropped > 0 && !kept.is_empty() {
+                let (mut sh, sfull, _) =
+                    run(s, shard, p, mode, &kept, &nums, smask, last_text && !dropped_last, p.typos, false, None, sc, memo);
+                for r in &mut sh {
+                    r.hit.score -= 0.35;
+                }
+                if hits.is_empty() {
+                    hits = sh;
+                    full |= sfull;
+                } else if !sh.is_empty() {
+                    merge_split_hits(&mut hits, sh, p.limit);
+                    full |= sfull;
+                }
+            }
+        }
+        let is_cjk = words.iter().any(|w| w.chars().any(text::is_ngram_script));
+        if pass != SearchPass::NoPartial
+            && !full
+            && !kind_full
+            && !nums.is_empty()
+            && words.len() >= MIN_WORDS_TO_LEAVE_OUT
+            && (p.typos || p.q.contains(',') || is_cjk)
+            && !(is_cjk && !hits.is_empty())
+        {
+            let partial = without_words(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, sc, memo);
+            if hits.is_empty() {
+                hits = partial;
+            } else if !partial.is_empty() {
+                merge_split_hits(&mut hits, partial, p.limit);
             }
         }
         if pass != SearchPass::NoPartial && hits.is_empty() && !nums.is_empty() && p.q.contains(',') {
@@ -2099,7 +2201,13 @@ fn without_comma_segments(
             strip_de_place_qualifiers(&mut sw, &mut smask);
         }
         let sub_nums: Vec<(String, usize)> = parsed.nums.into_iter().take(32).collect();
-        let (mut found, _, _) = run(s, shard, p, mode, &sw, &sub_nums, smask, true, false, false, Some(0), sc, memo);
+        let mut sub_p_q = sub_q.clone();
+        if p.q.ends_with(char::is_whitespace) || (mask & (1u16 << (n - 1))) == 0 || sub_q.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        {
+            sub_p_q.push(' ');
+        }
+        let sub_p = Query { q: sub_p_q, ..p.clone() };
+        let (mut found, _, _) = run(s, shard, &sub_p, mode, &sw, &sub_nums, smask, true, false, false, Some(0), sc, memo);
         found.retain(|h| {
             if h.hit.is_street_house() {
                 return true;
@@ -2194,7 +2302,11 @@ fn run(
         }
     }
     let has_filter = flt.is_some();
-    let unit = parse_of(&p.q, mode).unit.clone();
+    let parsed_meta = parse_of(&p.q, mode);
+    let unit = parsed_meta.unit.clone();
+    let house_before_comma = parsed_meta.house_before_comma;
+    let has_pre_comma_num = parsed_meta.has_pre_comma_num;
+    let num_after_comma_mask = parsed_meta.num_after_comma_mask;
     let allow_houses = flt.is_none_or(Filter::allows_house_number);
     let has_tag_filter = flt.is_some_and(|f| !f.include.is_empty() || !f.exclude.is_empty());
     let allow_atype = match flt.filter(|f| !f.layers.is_empty()) {
@@ -2263,7 +2375,7 @@ fn run(
     // comma, next to the street's own name.
     let before_comma_mask = if after_comma_mask != 0 { (((1u64 << nt.min(32)) - 1) as u32) & !after_comma_mask } else { 0 };
     let place_first = before_comma_mask != 0
-        && !parse_of(&p.q, mode).house_before_comma
+        && !house_before_comma
         && kind_mask & before_comma_mask == 0
         && kind_mask & after_comma_mask != 0
         && after_comma_mask & !kind_mask & !connector_mask != 0;
@@ -2382,10 +2494,11 @@ fn run(
     }
     // Synthetic house-number postings (`\x1e<norm_hn>`): O(1) Bloom check + zero-alloc dict lookup.
     // On older shards without house-number postings this skips immediately via the Bloom filter.
-    let mut hn_word: [(u8, u32); 4] = [(0, NONE); 4];
+    // Tuple: `(num_idx, word_id, is_base_num)` so unit-only postings never mark `nums[0]` completely covered.
+    let mut hn_word: [(u8, u32, bool); 4] = [(0, NONE, false); 4];
     let mut n_hn_word = 0usize;
     if allow_houses {
-        let mut push_hn = |k: u8, raw: &str| {
+        let mut push_hn = |k: u8, raw: &str, is_base: bool| {
             if n_hn_word >= hn_word.len() {
                 return;
             }
@@ -2397,8 +2510,10 @@ fn run(
                 if let Ok(ks) = std::str::from_utf8(&key[..1 + norm.len()]) {
                     if s.may_have_word(ks) {
                         if let Some(id) = dict.find(ks) {
-                            if !hn_word[..n_hn_word].iter().any(|&(_, existing)| existing == id) {
-                                hn_word[n_hn_word] = (k, id);
+                            if let Some(slot) = hn_word[..n_hn_word].iter_mut().find(|x| x.1 == id) {
+                                slot.2 |= is_base;
+                            } else {
+                                hn_word[n_hn_word] = (k, id, is_base);
                                 n_hn_word += 1;
                             }
                         }
@@ -2408,13 +2523,102 @@ fn run(
         };
         if let Some((house, whole)) = unit.as_ref() {
             if let Some(k) = nums.iter().position(|(q, _)| q == house) {
-                push_hn(k as u8, whole);
+                push_hn(k as u8, whole, false);
             }
         }
         for (k, (q, _)) in nums.iter().enumerate() {
-            push_hn(k as u8, q);
+            push_hn(k as u8, q, true);
         }
     }
+    // Restrict `\x1e<hn>` street-word intersections to the street side of any comma so a post-comma city word
+    // (e.g. `"baltimore"`, `"san jose"`, `"budapest"`, `"ferrara"`, `"salto"`) never intersects `\x1e<hn>` against
+    // streets NAMED after that city instead of streets IN that city. Recognize post-comma compound street suffixes
+    // (`"Sachsen, Hauptstraße 10"`, `"Berlin 10115, Friedrichstraße 10"`), post-comma-only house numbers
+    // (`"Wien, Graben 5"`, `"Berlin, Unter den Linden 10"`, `"New York, Broadway 100"`, `"Seoul, Gangnam-gu, Teheran-ro 152"`),
+    // and postcode-only prefixes (`"10115, Main St 12"`).
+    let pre_has_suffix = before_comma_mask != 0
+        && words.iter().enumerate().take(32).any(|(i, w)| {
+            (before_comma_mask & (1 << i)) != 0 && text::split_suffix(w, langs).is_some_and(|(_, suf)| text::is_street_kind(suf, langs))
+        });
+    let post_has_suffix = after_comma_mask != 0
+        && words.iter().enumerate().take(32).any(|(i, w)| {
+            (after_comma_mask & (1 << i)) != 0 && text::split_suffix(w, langs).is_some_and(|(_, suf)| text::is_street_kind(suf, langs))
+        });
+    let pre_num_is_pc = pc_word[..n_pc_word].iter().any(|&(pk, _)| (num_after_comma_mask & (1u32 << pk)) == 0);
+    let is_4digit_pc_cc = matches!(
+        s.meta.cc.as_str(),
+        "at" | "ch"
+            | "be"
+            | "dk"
+            | "no"
+            | "hu"
+            | "au"
+            | "nz"
+            | "za"
+            | "si"
+            | "bg"
+            | "lu"
+            | "li"
+            | "al"
+            | "am"
+            | "cy"
+            | "ge"
+            | "lv"
+            | "mk"
+            | "md"
+            | "ph"
+            | "tn"
+            | "ve"
+            | "bd"
+    );
+    let is_post_house_tok = |k: usize, q: &str, lead: usize| {
+        k < 32
+            && (num_after_comma_mask & (1 << k)) != 0
+            && !pc_word[..n_pc_word].iter().any(|&(pk, _)| pk as usize == k)
+            && ((1..=3).contains(&lead)
+                || (lead == 4 && (q.len() > 4 || !is_4digit_pc_cc))
+                || (lead == 0 && text::is_house_number_in(q, &s.meta.cc)))
+    };
+    let has_pre_house = house_before_comma
+        || nums.iter().enumerate().any(|(k, (_, lead))| {
+            k < 32
+                && (num_after_comma_mask & (1 << k)) == 0
+                && (1..=3).contains(lead)
+                && !pc_word[..n_pc_word].iter().any(|&(pk, _)| pk as usize == k)
+        });
+    let has_post_house = nums.iter().enumerate().any(|(k, (q, lead))| is_post_house_tok(k, q, *lead));
+    let post_only_house = !has_pre_house && (kind_mask & before_comma_mask) == 0 && !pre_has_suffix && has_post_house;
+    let eff_place_first = place_first
+        || (after_comma_mask != 0
+            && (before_comma_mask == 0
+                || post_only_house
+                || (post_has_suffix && !pre_has_suffix && !house_before_comma && (kind_mask & before_comma_mask) == 0)));
+    let hn_side_mask: u32 = if after_comma_mask == 0 {
+        u32::MAX
+    } else if eff_place_first {
+        after_comma_mask
+    } else {
+        before_comma_mask
+    };
+    let hn_has_hb = exp.iter().enumerate().take(nt).any(|(i, ex)| {
+        if i < 32 && (hn_side_mask & (1 << i)) == 0 {
+            return false;
+        }
+        let is_pfx_i = last_prefix && i == nt - 1 && ex.range.1 > ex.range.0;
+        let is_skip = i < 32 && (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1 << i) != 0;
+        let max_b = if is_skip { 512 * 1024 } else { 1024 * 1024 };
+        if is_pfx_i {
+            ex.bytes > 0 && ex.range.1 - ex.range.0 <= 2048 && ex.bytes <= 2 * 1024 * 1024
+        } else {
+            ex.bytes > 0 && ex.bytes <= max_b
+        }
+    });
+    let hn_has_small = hn_word[..n_hn_word].iter().any(|&(nk, hid, _)| {
+        !pc_word[..n_pc_word].iter().any(|&(pk, _)| pk == nk) && {
+            let b = s.post_bytes(hid, hid + 1);
+            b > 0 && b <= 24 * 1024
+        }
+    });
     let hn_can_intersect = allow_houses
         && n_hn_word > 0
         && p.lon.is_none()
@@ -2424,20 +2628,10 @@ fn run(
         && partial.is_none()
         && !p.interpolate
         && nums.len() == 1
-        && hn_word[..n_hn_word]
-            .iter()
-            .any(|&(nk, hid)| !pc_word[..n_pc_word].iter().any(|&(pk, _)| pk == nk) && s.post_bytes(hid, hid + 1) <= 64 * 1024)
-        && (nt == 1
-            || exp.iter().enumerate().take(nt).any(|(i, ex)| {
-                let is_pfx_i = last_prefix && i == nt - 1 && ex.range.1 > ex.range.0;
-                let is_skip = i < 32 && (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1 << i) != 0;
-                let max_b = if is_skip { 512 * 1024 } else { 1024 * 1024 };
-                if is_pfx_i {
-                    ex.bytes > 0 && ex.range.1 - ex.range.0 <= 1024 && ex.bytes <= 2 * 1024 * 1024
-                } else {
-                    ex.bytes > 0 && ex.bytes <= max_b
-                }
-            }));
+        && hn_word[..n_hn_word].iter().any(|&(nk, hid, is_base)| {
+            is_base && nk == 0 && !pc_word[..n_pc_word].iter().any(|&(pk, _)| pk == nk) && s.post_bytes(hid, hid + 1) <= 1024 * 1024
+        })
+        && (hn_has_hb || hn_has_small);
     let (plo, phi) = exp[nt - 1].range;
     let pchars = exp[nt - 1].chars;
     let begins = |t: u32| -> f32 {
@@ -2576,7 +2770,7 @@ fn run(
         let min_pre_cands = if !nums.is_empty() { 48 } else { 600 };
         if !typos
             && partial.is_none()
-            && (speculative_exact || (allowed == 0 && !nums.is_empty()))
+            && (speculative_exact || (allowed == 0 && !nums.is_empty() && nums.iter().all(|(_, d)| *d > 0 && *d <= 3)))
             && nt >= 2
             && cands.len() > min_pre_cands
         {
@@ -2686,6 +2880,46 @@ fn run(
                         }
                     });
                 }
+            } else if both && after_comma_mask != 0 && !place_first && v < 32 && (after_comma_mask & (1 << v)) != 0 {
+                // Multi-word city whose individual word's `AdmMem` exceeds `2 * COMMON_WALK` (e.g. `"Saint Charles"`,
+                // `"San Jose"`, `"Ciudad de la Costa"`): intersect the sorted admin-place lists of two post-comma words
+                // (including `"st"`/`"saint"` which sits in `kind_mask` for English streets) so only places actually
+                // containing BOTH words are walked against `set`.
+                if let Some(w2) = (0..nt).find(|&k| {
+                    k != v
+                        && k < 32
+                        && (after_comma_mask & (1 << k)) != 0
+                        && (connector_mask | admin_qual_mask | state_abbr_mask) & (1 << k) == 0
+                        && !exp[k].places.is_empty()
+                }) {
+                    let (p1, p2) = (&exp[v].places, &exp[w2].places);
+                    let mut shared: Vec<u32> = Vec::new();
+                    let (mut i1, mut i2) = (0usize, 0usize);
+                    let mut shared_bytes = 0usize;
+                    while i1 < p1.len() && i2 < p2.len() {
+                        match p1[i1].cmp(&p2[i2]) {
+                            std::cmp::Ordering::Less => i1 += 1,
+                            std::cmp::Ordering::Greater => i2 += 1,
+                            std::cmp::Ordering::Equal => {
+                                let t = p1[i1];
+                                shared_bytes = shared_bytes.saturating_add(s.adm_member_bytes(t));
+                                shared.push(t);
+                                i1 += 1;
+                                i2 += 1;
+                            }
+                        }
+                    }
+                    if !shared.is_empty() && shared_bytes <= 2 * COMMON_WALK {
+                        s.prefetch_adm_members(&shared, &mut pf_budget);
+                        for t in shared {
+                            Shard::walk_adm_members_raw(adm_off, adm_data, t, |e| {
+                                if set.has(e) {
+                                    cands.push(e);
+                                }
+                            });
+                        }
+                    }
+                }
             }
             if both {
                 // the rarer word's entries inside the bounding box or around the centre of the map, plus its
@@ -2758,6 +2992,47 @@ fn run(
                                             break;
                                         }
                                     }
+                                } else if set_valid && n_pfx > 512 {
+                                    // Wide prefix (`"40 Carrer de Sa"`, `"2 Via Pa"`, `"54 Rue des V"`, `"3 Strada L"`):
+                                    // scan `PostOff` sequentially (zero `EntHot` faults) to find the top 48 highest-
+                                    // frequency words in `[plo, phi)` and intersect their top postings against `set`.
+                                    let mut best_w: [(usize, u32); 48] = [(0, 0); 48];
+                                    let mut n_bw = 0usize;
+                                    let mut min_b = 0usize;
+                                    let scan_end = phi.min(plo.saturating_add(32_768));
+                                    for pid in plo..scan_end {
+                                        let pb = s.post_bytes(pid, pid + 1);
+                                        if pb == 0 || (n_bw == best_w.len() && pb <= min_b) {
+                                            continue;
+                                        }
+                                        if exp[u].ids.iter().any(|&(uid, _)| uid == pid) {
+                                            continue;
+                                        }
+                                        if n_bw < best_w.len() {
+                                            best_w[n_bw] = (pb, pid);
+                                            n_bw += 1;
+                                            if n_bw == best_w.len() {
+                                                min_b = best_w.iter().map(|x| x.0).min().unwrap_or(0);
+                                            }
+                                        } else if let Some(slot) = best_w.iter_mut().min_by_key(|x| x.0) {
+                                            *slot = (pb, pid);
+                                            min_b = best_w.iter().map(|x| x.0).min().unwrap_or(0);
+                                        }
+                                    }
+                                    best_w[..n_bw].sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                                    for &(_, pid) in &best_w[..n_bw] {
+                                        let mut taken = 0usize;
+                                        Shard::walk_postings_raw(post_off, post_data, pid, |e| {
+                                            if set.has(e) {
+                                                cands.push(e);
+                                            }
+                                            taken += 1;
+                                            taken < 48 && cands.len() < MAX_CANDIDATES
+                                        });
+                                        if cands.len() >= MAX_CANDIDATES {
+                                            break;
+                                        }
+                                    }
                                 }
                                 if cands.len() < 32 {
                                     let mut pfx_toks = [0u32; 96];
@@ -2800,8 +3075,24 @@ fn run(
                                     && exp[v].place_bytes <= 2 * COMMON_WALK;
                                 let skip_dump = v_complete && nt == 2 && !cands.is_empty() && (kind_mask == 0 || nums.is_empty());
                                 if !skip_dump {
-                                    let base_cap = if v_complete && cands.len() >= 128 { 256 } else { 1500 };
-                                    let max_scan = if local_found || base_cap < 1500 { 1000 } else { 4000 };
+                                    let cityless_num_pfx =
+                                        !typos && p.lon.is_none() && p.bbox.is_none() && after_comma_mask == 0 && want_num;
+                                    let base_cap = if v_complete && cands.len() >= 128 {
+                                        256
+                                    } else if cityless_num_pfx {
+                                        500
+                                    } else {
+                                        1500
+                                    };
+                                    let max_scan = if local_found || base_cap < 1500 {
+                                        if cityless_num_pfx {
+                                            1200
+                                        } else {
+                                            1000
+                                        }
+                                    } else {
+                                        4000
+                                    };
                                     let mut n = 0usize;
                                     let mut numbered = 0usize;
                                     walk_names(post_off, post_data, &exp[u], |e| {
@@ -2926,12 +3217,72 @@ fn run(
         }
         let (lo, hi) = exp[i].range;
         if hi > lo && cands.len() < cands_cap {
-            let top = if !has_filter && (hi - lo) as usize > PFX_MIN_WORDS { s.prefix_top(words[i]) } else { None };
+            // `prefix_top` ranks purely by global importance (cities, schools, stations, banks — almost all with
+            // `nnum == 0`). When a house number is queried (`want_num`), also pick the highest-frequency words in
+            // `[lo, hi)` via sequential `PostOff` scan so major streets (`Szkolna`, `Kiefernstraße`, `Sokołowska`)
+            // are never starved behind houseless POIs like `Szkoła Podstawowa`.
+            let top = if !has_filter && !want_num && (hi - lo) as usize > PFX_MIN_WORDS { s.prefix_top(words[i]) } else { None };
             match top {
                 Some(top) => cands.extend_from_slice(top),
                 None => {
                     let n_range = (hi - lo) as usize;
-                    if want_num && n_range <= 256 {
+                    if want_num && n_range > 256 {
+                        if let Some(ptop) = s.prefix_top(words[i]) {
+                            cands.extend_from_slice(ptop);
+                        }
+                        let mut best_w: [(usize, u32); 32] = [(0, 0); 32];
+                        let mut n_bw = 0usize;
+                        let mut min_b = 0usize;
+                        let scan_end = hi.min(lo.saturating_add(16_384));
+                        for id in lo..scan_end {
+                            let pb = s.post_bytes(id, id + 1);
+                            if pb == 0 || (n_bw == best_w.len() && pb <= min_b) {
+                                continue;
+                            }
+                            if n_bw < best_w.len() {
+                                best_w[n_bw] = (pb, id);
+                                n_bw += 1;
+                                if n_bw == best_w.len() {
+                                    min_b = best_w.iter().map(|x| x.0).min().unwrap_or(0);
+                                }
+                            } else if let Some(slot) = best_w.iter_mut().min_by_key(|x| x.0) {
+                                *slot = (pb, id);
+                                min_b = best_w.iter().map(|x| x.0).min().unwrap_or(0);
+                            }
+                        }
+                        best_w[..n_bw].sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                        let mut total_hot_scans = 0usize;
+                        for &(_, id) in &best_w[..n_bw] {
+                            let mut seen = 0usize;
+                            let mut numbered = 0usize;
+                            for e in s.postings(id) {
+                                if seen < 32 {
+                                    cands.push(e);
+                                    seen += 1;
+                                } else {
+                                    if total_hot_scans >= 400 || seen >= 256 || numbered >= 32 {
+                                        break;
+                                    }
+                                    seen += 1;
+                                    total_hot_scans += 1;
+                                    let ent = match &hot_scan {
+                                        Some(h) => h.ent_hot(e, None).0,
+                                        None => s.ent(e),
+                                    };
+                                    if ent.kind == 1 && ent.nnum > 0 {
+                                        cands.push(e);
+                                        numbered += 1;
+                                    }
+                                }
+                                if cands.len() >= cands_cap {
+                                    break;
+                                }
+                            }
+                            if cands.len() >= cands_cap {
+                                break;
+                            }
+                        }
+                    } else if want_num && n_range <= 256 {
                         let per_pfx = (cands_cap / n_range.max(1)).clamp(24, 64);
                         let mut total_hot_scans = 0usize;
                         for id in lo..hi {
@@ -3067,19 +3418,24 @@ fn run(
         pc_guided_hits = near.len() > near_before_pc;
     }
     // Selective house-number-guided gathering (`\x1e<norm_hn>`): when a shard indexes the queried house
-    // number directly (<= 8,192 streets), intersect its compact sequential posting list against the street
-    // word(s) so rare-house prefixes (`"746 Grande"`, `"19b Wilhelms"`, `"800 Pasaje P"`, `"5891 Avenue Dec"`,
-    // `"25 Sokoło"`) find exact house-bearing streets in sub-millisecond time without scanning thousands of
-    // houseless or wrong-number streets.
+    // number directly (up to 262,144 streets), intersect its compact sequential posting list against the
+    // street word(s) using exact two-pointer streaming merge (zero `SET_IDS` truncation on single sorted lists)
+    // or small-side `IdSet` hashing, tracking `hn_complete` so truncated or place-ambiguous intersections never
+    // prune fallback `cands`.
+    let mut hn_complete = false;
+    let has_cjk = words.iter().any(|w| w.chars().any(text::is_ngram_script));
     if n_hn_word > 0 && allow_houses {
         let mut hn_by_bytes: [usize; MAX_WORDS] = [0; MAX_WORDS];
         let mut n_hb = 0usize;
         for (i, ex) in exp.iter().enumerate().take(nt) {
+            if i < 32 && (hn_side_mask & (1 << i)) == 0 {
+                continue;
+            }
             let is_pfx_i = last_prefix && i == nt - 1 && ex.range.1 > ex.range.0;
             let is_skip = i < 32 && (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1 << i) != 0;
             let max_b = if is_skip { 512 * 1024 } else { 1024 * 1024 };
             let ok = if is_pfx_i {
-                ex.bytes > 0 && ex.range.1 - ex.range.0 <= 1024 && ex.bytes <= 2 * 1024 * 1024
+                ex.bytes > 0 && ex.range.1 - ex.range.0 <= 2048 && ex.bytes <= 2 * 1024 * 1024
             } else {
                 ex.bytes > 0 && ex.bytes <= max_b
             };
@@ -3088,87 +3444,311 @@ fn run(
                 n_hb += 1;
             }
         }
+        let req_mask: u16 = (0..nt.min(16))
+            .filter(|&i| {
+                (hn_side_mask & (1u32 << i)) != 0 && (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1u32 << i) == 0
+            })
+            .fold(0u16, |acc, i| acc | (1u16 << i));
+        // Treat both non-empty `places` AND overflowed wide-prefix `place_bytes > 0` (`> 4096` admin areas)
+        // as place-capable words, and apply that guard whenever `hn_side_mask` can mix city/district words
+        // alongside street words (comma-less queries, multi-word street sides like `"Hauptstraße 10 Leipzig, Sachsen"`,
+        // postcode-first queries, and multi-comma place-first queries).
+        let has_places = |i: usize| !exp[i].places.is_empty() || exp[i].place_bytes > 0;
+        let side_word_mask: u32 = hn_side_mask & if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
+        let side_may_have_place = after_comma_mask == 0
+            || side_word_mask.count_ones() >= 2
+            || (eff_place_first && (before_comma_mask == 0 || p.q.matches(',').count() >= 2));
+        let is_3digit_pc_cc = matches!(s.meta.cc.as_str(), "is" | "fo" | "mg" | "pg" | "ls");
+        let starts_with_num0 = after_comma_mask == 0
+            && !has_cjk
+            && s.meta.cc != "jp"
+            && nums.len() == 1
+            && !nums[0].0.contains(['-', '/'])
+            && n_pc_word == 0
+            && !(nums[0].1 == 3 && nums[0].0.len() == 3 && is_3digit_pc_cc)
+            && p.q.split_whitespace().next().is_some_and(|tok| norm_num(tok) == nums[0].0)
+            && (nums[0].1 <= 3 || nums[0].0.len() > nums[0].1 || (nt >= 1 && (kind_mask & 1) != 0));
+        // A word is guaranteed to belong to street `Postings` (not a detached city/district in `Places`) when:
+        // - `hn_side_mask` cleanly isolates a single-word street side of a comma (`!side_may_have_place`), OR
+        // - the word has no `Places` matches at all (`!has_places(i)`), OR
+        // - the query has only one text word (`nt == 1`, `"11A Klon"`), OR
+        // - the query starts with a leading house number (`<hn> <street...>`): either the first non-skip
+        //   multi-char word immediately after `<hn>` (`"153 Sandra Cre"`, `"200 General G"`), or a pure
+        //   `<hn> <street_kind> <connector...> <last_word>` prefix (`"20 Rue de la Ju"`, `"7 Rue du M"`,
+        //   `"47 Calle de Vil"`, `"24 Carrer d'U"` — excluding `<hn> <street> <article-city>` like `"10 Main St Las Vegas"`).
+        let pure_kind_conn_tail =
+            starts_with_num0 && (kind_mask & 1) != 0 && nt >= 3 && (1..nt - 1).all(|j| j < 32 && (connector_mask & (1u32 << j)) != 0);
+        let is_guaranteed_street_word = |i: usize| -> bool {
+            !side_may_have_place
+                || !has_places(i)
+                || (after_comma_mask == 0 && nt == 1)
+                || (starts_with_num0
+                    && i == 0
+                    && (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & 1 == 0
+                    && words[0].len() > 1)
+                || (pure_kind_conn_tail && (i == 0 || i == nt - 1))
+        };
         hn_by_bytes[..n_hb].sort_by_key(|&i| {
+            let is_place = (!is_guaranteed_street_word(i)) as u8;
             let is_skip = (i < 32 && (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1 << i) != 0) as u8;
-            (is_skip, exp[i].bytes)
+            (is_place, is_skip, exp[i].bytes)
         });
         let hn_hot = s.hot_view();
         let mut hn_toks = [0u32; 96];
-        let req_mask: u16 = (0..nt.min(16))
-            .filter(|&i| (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1u32 << i) == 0)
-            .fold(0u16, |acc, i| acc | (1u16 << i));
+        let req_has_place = side_may_have_place && (0..nt.min(16)).any(|i| (req_mask & (1u16 << i)) != 0 && !is_guaranteed_street_word(i));
         let last_bit_h: u16 = if nt > 0 && nt <= 16 { 1u16 << (nt - 1) } else { 0 };
-        for &(num_k, hn_id) in &hn_word[..n_hn_word] {
+        let mut ran_any_hn = false;
+        let mut base_hn_ran = false;
+        let mut any_hn_truncated = false;
+        for &(num_k, hn_id, is_base) in &hn_word[..n_hn_word] {
             // Skip numbers that already matched as a postcode token.
             if pc_word[..n_pc_word].iter().any(|&(pk, _)| pk == num_k) {
                 continue;
             }
-            if s.post_bytes(hn_id, hn_id + 1) > 64 * 1024 {
+            let hn_bytes = s.post_bytes(hn_id, hn_id + 1);
+            if hn_bytes == 0 || hn_bytes > 1024 * 1024 {
+                any_hn_truncated = true;
                 continue;
             }
             s.prefetch_postings(&[(hn_id, 1.0)], (0, 0), &mut pf_budget);
-            set.clear();
-            let mut held = 0usize;
-            for e in s.postings(hn_id) {
-                set.add(e);
-                held += 1;
-                if held >= SET_IDS {
-                    break;
-                }
-            }
-            if held == 0 {
-                continue;
-            }
             let before = near.len();
             if n_hb > 0 {
+                ran_any_hn = true;
+                if is_base && num_k == 0 {
+                    base_hn_ran = true;
+                }
                 let k = hn_by_bytes[0];
                 let k_is_skip = k < 32 && (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1 << k) != 0;
+                if !is_guaranteed_street_word(k) {
+                    // `exp[k]` can match via `Places` (`AdmMembers`) instead of street `Postings`, so
+                    // intersecting `Postings(k) ∩ Postings(\x1e<hn>)` is not guaranteed complete.
+                    any_hn_truncated = true;
+                }
                 let ex = &exp[k];
-                if k_is_skip && req_mask != 0 && after_comma_mask == 0 {
-                    // Best available sequential word is a generic street kind (`"carrer"`, `"pasaje"`, `"strada"`)
-                    // while the distinctive name/prefix (`"sa*"`, `"p*"`) was too wide to intersect sequentially:
-                    // intersect `hn_id ∩ kind` first in `PostData` (0 faults), then filter only matching entries
-                    // against `req_mask` in `EntHot` (bounded at 1,024 checks).
+                let small_ex = ex.bytes <= hn_bytes && ex.bytes <= 256 * 1024;
+                if k_is_skip && after_comma_mask == 0 {
+                    // Best available sequential word is a generic street kind (`"carrer"`, `"pasaje"`, `"strada"`,
+                    // `"route"`) or a prefix starting with one (`"st*"`, `"str*"`): intersect `hn_id ∩ kind` first
+                    // in `PostData` (including `ex.range` for live prefixes), then filter against `req_mask` in `EntHot`.
+                    // Exclude `state_abbr_mask | admin_qual_mask` from `all_side_mask` because `hn_toks` holds only
+                    // name/alt/class tokens, never `adm.state`.
+                    let all_side_mask: u16 = (0..nt.min(16))
+                        .filter(|&i| (state_abbr_mask | admin_qual_mask) & (1u32 << i) == 0)
+                        .fold(0u16, |acc, i| acc | (1u16 << i));
+                    if req_has_place || (req_mask == 0 && all_side_mask == 0) {
+                        any_hn_truncated = true;
+                    }
                     let mut hn_cursor = (usize::MAX, 0usize, 0usize);
                     let mut checked = 0usize;
-                    let mut check_ent = |e: u32| -> bool {
-                        if !set.has(e) {
-                            return true;
+                    set.clear();
+                    let mut held = 0usize;
+                    if small_ex {
+                        for &(id, _) in &ex.ids {
+                            Shard::walk_postings_raw(post_off, post_data, id, |e| {
+                                set.add(e);
+                                held += 1;
+                                held < SET_IDS
+                            });
+                            if held >= SET_IDS {
+                                break;
+                            }
                         }
-                        checked += 1;
-                        let n = match &hn_hot {
-                            Some(h) => h.ent_hot(e, Some(&mut hn_toks)).1,
-                            None => s.ent_tokens(e, &mut hn_toks, &mut hn_cursor).1,
-                        };
-                        let mut got = 0u16;
-                        for &t in &hn_toks[..n] {
-                            let hit = m.get(t);
-                            let earlier = hit.is_some_and(|(mk, _)| (mk & !last_bit_h) != 0);
-                            let mk = hit.map_or(0u16, |(mk, _)| mk)
-                                | if last_prefix && t >= plo && t < phi && !earlier { last_bit_h } else { 0 };
-                            got |= mk;
+                        if ex.range.1 > ex.range.0 && held < SET_IDS {
+                            let lim = ex.range.0.saturating_add(2048);
+                            if ex.range.1 > lim {
+                                any_hn_truncated = true;
+                            }
+                            for id in ex.range.0..ex.range.1.min(lim) {
+                                Shard::walk_postings_raw(post_off, post_data, id, |e| {
+                                    set.add(e);
+                                    held += 1;
+                                    held < SET_IDS
+                                });
+                                if held >= SET_IDS {
+                                    break;
+                                }
+                            }
                         }
-                        if (got & req_mask) != 0 {
-                            near.push(e);
+                        if held >= SET_IDS {
+                            any_hn_truncated = true;
                         }
-                        checked < 1024 && near.len() < MAX_CANDIDATES
-                    };
+                        if held > 0 {
+                            Shard::walk_postings_raw(post_off, post_data, hn_id, |e| {
+                                if !set.has(e) {
+                                    return true;
+                                }
+                                checked += 1;
+                                let n = match &hn_hot {
+                                    Some(h) => h.ent_hot(e, Some(&mut hn_toks)).1,
+                                    None => s.ent_tokens(e, &mut hn_toks, &mut hn_cursor).1,
+                                };
+                                let mut got = 0u16;
+                                for &t in &hn_toks[..n] {
+                                    let hit = m.get(t);
+                                    let earlier = hit.is_some_and(|(mk, _)| (mk & !last_bit_h) != 0);
+                                    let mk = hit.map_or(0u16, |(mk, _)| mk)
+                                        | if last_prefix && t >= plo && t < phi && !earlier { last_bit_h } else { 0 };
+                                    got |= mk;
+                                }
+                                let keep = if req_mask != 0 {
+                                    (got & req_mask) != 0
+                                } else if all_side_mask != 0 {
+                                    (got & all_side_mask) == all_side_mask
+                                } else {
+                                    got != 0
+                                };
+                                if keep {
+                                    near.push(e);
+                                }
+                                checked < 2048 && near.len() < MAX_CANDIDATES
+                            });
+                        }
+                    } else {
+                        for e in s.postings(hn_id) {
+                            set.add(e);
+                            held += 1;
+                            if held >= SET_IDS {
+                                any_hn_truncated = true;
+                                break;
+                            }
+                        }
+                        if held > 0 {
+                            let mut check_ent = |e: u32| -> bool {
+                                if !set.has(e) {
+                                    return true;
+                                }
+                                checked += 1;
+                                let n = match &hn_hot {
+                                    Some(h) => h.ent_hot(e, Some(&mut hn_toks)).1,
+                                    None => s.ent_tokens(e, &mut hn_toks, &mut hn_cursor).1,
+                                };
+                                let mut got = 0u16;
+                                for &t in &hn_toks[..n] {
+                                    let hit = m.get(t);
+                                    let earlier = hit.is_some_and(|(mk, _)| (mk & !last_bit_h) != 0);
+                                    let mk = hit.map_or(0u16, |(mk, _)| mk)
+                                        | if last_prefix && t >= plo && t < phi && !earlier { last_bit_h } else { 0 };
+                                    got |= mk;
+                                }
+                                let keep = if req_mask != 0 {
+                                    (got & req_mask) != 0
+                                } else if all_side_mask != 0 {
+                                    (got & all_side_mask) == all_side_mask
+                                } else {
+                                    got != 0
+                                };
+                                if keep {
+                                    near.push(e);
+                                }
+                                checked < 2048 && near.len() < MAX_CANDIDATES
+                            };
+                            let mut stop = false;
+                            for &(id, _) in &ex.ids {
+                                if !Shard::walk_postings_raw(post_off, post_data, id, &mut check_ent) {
+                                    stop = true;
+                                    break;
+                                }
+                            }
+                            if !stop && ex.range.1 > ex.range.0 {
+                                let lim = ex.range.0.saturating_add(2048);
+                                if ex.range.1 > lim {
+                                    any_hn_truncated = true;
+                                }
+                                for id in ex.range.0..ex.range.1.min(lim) {
+                                    if !Shard::walk_postings_raw(post_off, post_data, id, &mut check_ent) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if checked >= 2048 || near.len() >= MAX_CANDIDATES {
+                        any_hn_truncated = true;
+                    }
+                } else if ex.ids.len() == 1 && ex.range.0 == ex.range.1 {
+                    // Exact O(|A| + |B|) streaming two-pointer merge on two ascending posting lists:
+                    // zero `IdSet` usage and zero `SET_IDS` truncation even for 262k-entry house numbers.
+                    let mut it_a = s.postings(ex.ids[0].0);
+                    let mut it_b = s.postings(hn_id);
+                    let mut a = it_a.next();
+                    let mut b = it_b.next();
+                    while let (Some(va), Some(vb)) = (a, b) {
+                        if va == vb {
+                            near.push(va);
+                            if near.len() >= MAX_CANDIDATES {
+                                any_hn_truncated = true;
+                                break;
+                            }
+                            a = it_a.next();
+                            b = it_b.next();
+                        } else if va < vb {
+                            a = it_a.next();
+                        } else {
+                            b = it_b.next();
+                        }
+                    }
+                } else if small_ex {
+                    // Put the smaller street-word side into `IdSet` and stream `\x1e<hn>` sequentially so
+                    // common house numbers (`1`..`100` with up to 262k streets) never truncate at `SET_IDS`.
+                    set.clear();
+                    let mut held = 0usize;
                     for &(id, _) in &ex.ids {
-                        if !Shard::walk_postings_raw(post_off, post_data, id, &mut check_ent) {
+                        Shard::walk_postings_raw(post_off, post_data, id, |e| {
+                            set.add(e);
+                            held += 1;
+                            held < SET_IDS
+                        });
+                        if held >= SET_IDS {
                             break;
                         }
                     }
-                } else {
-                    for &(id, _) in &ex.ids {
-                        Shard::walk_postings_raw(post_off, post_data, id, |e| {
+                    if ex.range.1 > ex.range.0 && held < SET_IDS {
+                        let lim = ex.range.0.saturating_add(2048);
+                        if ex.range.1 > lim {
+                            any_hn_truncated = true;
+                        }
+                        for id in ex.range.0..ex.range.1.min(lim) {
+                            Shard::walk_postings_raw(post_off, post_data, id, |e| {
+                                set.add(e);
+                                held += 1;
+                                held < SET_IDS
+                            });
+                            if held >= SET_IDS {
+                                break;
+                            }
+                        }
+                    }
+                    if held >= SET_IDS {
+                        any_hn_truncated = true;
+                    }
+                    if held > 0 {
+                        Shard::walk_postings_raw(post_off, post_data, hn_id, |e| {
                             if set.has(e) {
                                 near.push(e);
                             }
                             near.len() < MAX_CANDIDATES
                         });
+                        if near.len() >= MAX_CANDIDATES {
+                            any_hn_truncated = true;
+                        }
                     }
-                    if ex.range.1 > ex.range.0 {
-                        for id in ex.range.0..ex.range.1.min(ex.range.0.saturating_add(1024)) {
+                } else {
+                    set.clear();
+                    let mut held = 0usize;
+                    for e in s.postings(hn_id) {
+                        set.add(e);
+                        held += 1;
+                        if held >= SET_IDS {
+                            any_hn_truncated = true;
+                            break;
+                        }
+                    }
+                    if held > 0 {
+                        for &(id, _) in &ex.ids {
+                            if near.len() >= MAX_CANDIDATES {
+                                any_hn_truncated = true;
+                                break;
+                            }
                             Shard::walk_postings_raw(post_off, post_data, id, |e| {
                                 if set.has(e) {
                                     near.push(e);
@@ -3176,17 +3756,49 @@ fn run(
                                 near.len() < MAX_CANDIDATES
                             });
                             if near.len() >= MAX_CANDIDATES {
+                                any_hn_truncated = true;
                                 break;
+                            }
+                        }
+                        if ex.range.1 > ex.range.0 && near.len() < MAX_CANDIDATES {
+                            let lim = ex.range.0.saturating_add(2048);
+                            if ex.range.1 > lim {
+                                any_hn_truncated = true;
+                            }
+                            for id in ex.range.0..ex.range.1.min(lim) {
+                                Shard::walk_postings_raw(post_off, post_data, id, |e| {
+                                    if set.has(e) {
+                                        near.push(e);
+                                    }
+                                    near.len() < MAX_CANDIDATES
+                                });
+                                if near.len() >= MAX_CANDIDATES {
+                                    any_hn_truncated = true;
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            } else if held <= 1024 {
+            } else if hn_bytes <= 24 * 1024 {
+                ran_any_hn = true;
+                if is_base && num_k == 0 {
+                    base_hn_ran = true;
+                }
+                if req_has_place {
+                    any_hn_truncated = true;
+                }
                 // Every street word exceeded the sequential cap (e.g. `"800 Pasaje P"`, `"80 Strada T"`,
-                // `"40 Carrer de Sa"`): scan the <= 1,024 entries carrying this house number directly against
+                // `"40 Carrer de Sa"`): scan the <= 3,072 entries carrying this house number directly against
                 // `marks` / `[plo, phi)`.
                 let mut hn_cursor = (usize::MAX, 0usize, 0usize);
-                for e in s.postings(hn_id).take(1024) {
+                let mut scanned = 0usize;
+                for e in s.postings(hn_id) {
+                    scanned += 1;
+                    if scanned > 3072 {
+                        any_hn_truncated = true;
+                        break;
+                    }
                     let n = match &hn_hot {
                         Some(h) => h.ent_hot(e, Some(&mut hn_toks)).1,
                         None => s.ent_tokens(e, &mut hn_toks, &mut hn_cursor).1,
@@ -3202,14 +3814,63 @@ fn run(
                     if (req_mask != 0 && (got & req_mask) != 0) || (req_mask == 0 && got != 0) {
                         near.push(e);
                         if near.len() >= MAX_CANDIDATES {
+                            any_hn_truncated = true;
                             break;
                         }
                     }
                 }
+            } else {
+                any_hn_truncated = true;
             }
             if near.len() > before {
                 hn_guided_hits = true;
             }
+        }
+        let plain_single_hn = nums.len() == 1 && !nums[0].0.contains(['-', '/']) && s.meta.cc != "jp" && !has_cjk;
+        hn_complete = ran_any_hn && base_hn_ran && plain_single_hn && !any_hn_truncated;
+    }
+    // Two-number exact union fast path (`"7719 147A St"`, `"4 168 So"`, `"9001 150 Stre"`): when one number
+    // names the street (`num_word`) and another has a selective house-number posting list (`\x1e<hn>`),
+    // intersect them directly in `PostData` (smaller side in `IdSet`) instead of scanning mega street-kind lists.
+    if allow_houses && has_num_word && nums.len() >= 2 && n_hn_word > 0 {
+        let mut hn_union_added = false;
+        for &(hn_k, hn_id, _) in &hn_word[..n_hn_word] {
+            let hn_bytes = s.post_bytes(hn_id, hn_id + 1);
+            if pc_word[..n_pc_word].iter().any(|&(pk, _)| pk == hn_k) || hn_bytes == 0 || hn_bytes > 1024 * 1024 {
+                continue;
+            }
+            for (nk, &nw_id) in num_word.iter().enumerate() {
+                if nk == hn_k as usize || nw_id == NONE {
+                    continue;
+                }
+                let nw_bytes = s.post_bytes(nw_id, nw_id + 1);
+                if nw_bytes == 0 || nw_bytes > 512 * 1024 {
+                    continue;
+                }
+                let (small_id, big_id) = if nw_bytes <= hn_bytes { (nw_id, hn_id) } else { (hn_id, nw_id) };
+                set.clear();
+                let mut held = 0usize;
+                for e in s.postings(small_id) {
+                    set.add(e);
+                    held += 1;
+                    if held >= SET_IDS {
+                        break;
+                    }
+                }
+                if held == 0 {
+                    continue;
+                }
+                Shard::walk_postings_raw(post_off, post_data, big_id, |e| {
+                    if set.has(e) {
+                        near.push(e);
+                        hn_union_added = true;
+                    }
+                    near.len() < MAX_CANDIDATES
+                });
+            }
+        }
+        if hn_union_added {
+            hn_guided_hits = true;
         }
     }
     // A street that only its number names ("Calle 42 480, Mérida", "Carrera 7 # 15-90, Bogotá", "6833 N 3525 W, Cedar
@@ -3362,25 +4023,32 @@ fn run(
         cands.extend_from_slice(near);
         cands.sort_unstable();
         cands.dedup();
+    // Selective house-number fast path: keep every exact-house match in `near` plus a small top fallback
+    // (preserving range/partial matches without faulting thousands of wrong-number streets). Runs on ALL
+    // exact/non-typo queries (including guessed multi-word prefix shards where `speculative_exact` is false).
+    // When `hn_can_intersect` already proved zero exact-house streets exist in this shard on a cityless prefix
+    // (`near.is_empty()`), cap fallback scoring at 64 entries instead of decoding thousands of wrong-number streets.
     } else if p.lon.is_none()
         && p.bbox.is_none()
         && !has_filter
         && !typos
         && partial.is_none()
         && !p.interpolate
-        && hn_guided_hits
         && nums.len() == 1
-        && (nt == 1 || speculative_exact)
-        && !near.is_empty()
+        && hn_complete
+        && (hn_guided_hits || (hn_can_intersect && after_comma_mask == 0))
     {
-        // Selective house-number fast path: keep every exact-house match in `near` plus top 64 general
-        // candidates (preserving range/partial matches without faulting thousands of wrong-number streets).
         cands.sort_unstable();
         cands.dedup();
-        cands.truncate(64);
-        cands.extend_from_slice(near);
-        cands.sort_unstable();
-        cands.dedup();
+        // Keep >= 64 fallback streets even when `near.is_empty()` so range (`"10-14"`), suffixed (`"12a"`),
+        // and leading-zero (`"012"`) house matches are never crushed away by an exact-number miss.
+        let fb_cap = if after_comma_mask != 0 { 256 } else { 64 };
+        cands.truncate(fb_cap);
+        if !near.is_empty() {
+            cands.extend_from_slice(near);
+            cands.sort_unstable();
+            cands.dedup();
+        }
     } else if !near.is_empty() && cands.len() <= MAX_CANDIDATES {
         cands.extend_from_slice(near);
         cands.sort_unstable();
@@ -3419,15 +4087,19 @@ fn run(
     let letter_mask =
         (0..nt.min(32)).filter(|&i| words[i].len() == 1 && words[i].as_bytes()[0].is_ascii_alphabetic()).fold(0u32, |m, i| m | 1 << i);
     let query_mask = if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
-    // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
-    // strictly before the comma, a candidate street matching only post-comma words in its display name has
-    // swapped street and city across the comma (e.g. "Erlangenstr. 16, 90765 Fuerth" -> "Fürther Straße, Erlangen").
+    // When a comma separates `<street>, <city>` and either a street-kind token/suffix OR a house number appears
+    // strictly before the comma (e.g. `"Erlangenstr. 16, 90765 Fuerth"`, `"San Lorenzo 900, Granadero Baigorria"`,
+    // `"Uruguay 4502, Fray Bentos"`), a candidate street matching only post-comma words in its display name has
+    // swapped street and city across the comma.
+    let all_nums_mask: u32 = if nums.len() >= 32 { u32::MAX } else { (1u32 << nums.len()) - 1 };
+    let no_post_comma_num = (num_after_comma_mask & all_nums_mask) == 0;
+    let pre_4d_house = has_pre_comma_num && no_post_comma_num && !pre_num_is_pc && !is_4digit_pc_cc;
     let pre_has_street = before_comma_mask != 0
+        && !eff_place_first
         && (kind_mask & after_comma_mask) == 0
-        && ((kind_mask & before_comma_mask) != 0
-            || words.iter().enumerate().take(32).any(|(i, w)| {
-                (before_comma_mask & (1 << i)) != 0 && text::split_suffix(w, langs).is_some_and(|(_, suf)| text::is_street_kind(suf, langs))
-            }));
+        && !post_has_suffix
+        && ((kind_mask & before_comma_mask) != 0 || (house_before_comma && !has_post_house) || pre_4d_house || pre_has_suffix);
+    let block_post_comma_num_named = pre_has_street && (num_after_comma_mask & all_nums_mask) != all_nums_mask;
     let mut cursor = (usize::MAX, 0usize, 0usize);
     let last_bit: u16 = if nt > 0 { 1u16 << (nt - 1) } else { 0 };
     let pos_geo = p.lon.zip(p.lat).filter(|&(lon, lat)| lon.is_finite() && lat.is_finite()).map(|(lon, lat)| {
@@ -3440,47 +4112,65 @@ fn run(
     // entries are numbered in descending `rank = imp + type_bonus` order (`type_bonus <= 0.30` for places,
     // `<= 0.03` for streets/POIs), so once `p.limit` distinct-location non-accessory hits exceed the maximum
     // mathematically achievable score of any remaining entry, no further candidate can enter top-k.
+    // Disable when a postcode posting exists or a 3-digit token also appears in the dictionary (3-digit postcodes
+    // in IS/FO/MG/PG/LS can earn `+1.5` exact_pc + `+4.0..+5.0` pc_ent_match).
     // (with typos the scores are set right at the end, so all are needed)
     let can_early_exit = !typos
         && pos_geo.is_none()
         && p.limit > 0
         && p.limit <= 16
         && ncands > 32
-        && (nums.is_empty() || (nums.len() == 1 && (1..=3).contains(&nums[0].1)));
+        && n_pc_word == 0
+        && (nums.is_empty() || (nums.len() == 1 && (1..=3).contains(&nums[0].1) && !(nums[0].1 == 3 && has_num_word)));
     let pure_prefix_last = last_prefix && exp[nt - 1].ids.is_empty() && (nt > 32 || state_abbr_mask & (1u32 << (nt - 1)) == 0);
     let max_pfx = prefix_score(pchars, pchars + 1.0);
     let comma_bonus = if after_comma_mask != 0 { 0.35 } else { 0.0 };
+    let extra_hn_bonus = if unit.is_some() || nums.first().is_some_and(|(q, _)| q.starts_with('0') && q.len() > 1) { 0.25 } else { 0.0 };
+    let extra_state = if state_abbr_mask != 0 { 0.20 } else { 0.0 };
+    let starts_first_bonus = if nums.is_empty() && last_prefix && !trailing_ws { 0.15 } else { 0.0 };
+    // A single-word translated city (`"Munich"` -> `e.name = "München"`, `adm_near` has `"munich"`) can earn
+    // both `full_exact` and `place_hits = 1` (+0.35) when `exp[0].places` is non-empty.
+    let single_place_bonus = if nt == 1 && !exp[0].places.is_empty() { 0.35 } else { 0.0 };
     let max_non_imp_score: f32 = if nums.is_empty() {
         if pure_prefix_last {
-            // Trailing word has no exact dictionary match: for `nt == 1`, `full_exact` (+0.6) is impossible and
-            // `best[0] <= max_pfx`; for `nt >= 2`, `exact_name_mask == query_mask` (+0.7) is impossible while
-            // `full_exact` (+0.6) remains possible if `nw < nt` and the prefix matched in `adm`.
             if nt == 1 {
-                3.0 * max_pfx + 1.2 + 0.60 + comma_bonus
+                3.0 * max_pfx + 1.2 + 0.60 + comma_bonus + starts_first_bonus + single_place_bonus
             } else {
-                3.0 * ((nt - 1) as f32 + max_pfx) / nt as f32
-                    + 1.2
-                    + 0.6
-                    + 1.40
-                    + 0.70
-                    + 0.60
-                    + if state_abbr_mask != 0 { 0.20 } else { 0.0 }
+                3.0 * ((nt - 1) as f32 + max_pfx) / nt as f32 + 1.2 + 0.6 + 1.40 + 0.70 + 0.60 + extra_state + starts_first_bonus
             }
         } else if nt == 1 {
-            5.40 + comma_bonus
+            5.40 + comma_bonus + starts_first_bonus + single_place_bonus
         } else {
-            7.50 + if state_abbr_mask != 0 { 0.20 } else { 0.0 }
+            7.50 + extra_state + starts_first_bonus
         }
     } else if pure_prefix_last {
+        let pfx_place = if exp.iter().any(|ex| !ex.places.is_empty()) { 0.35 } else { 0.0 };
         if nt == 1 && !has_num_word {
-            3.0 * max_pfx + 1.2 + 0.25 + 2.10 + comma_bonus
+            3.0 * max_pfx + 1.2 + 0.25 + 2.00 + pfx_place + extra_hn_bonus + comma_bonus
         } else {
-            3.0 * ((nt - 1) as f32 + max_pfx) / nt as f32 + 1.2 + 0.6 + 0.70 + 0.25 + 2.10 + if state_abbr_mask != 0 { 0.20 } else { 0.0 }
+            3.0 * ((nt - 1) as f32 + max_pfx) / nt as f32
+                + 1.2
+                + 0.6
+                + 0.70
+                + 0.25
+                + 2.00
+                + 0.10
+                + extra_hn_bonus
+                + if has_num_word { 0.50 } else { 0.0 }
+                + extra_state
         }
     } else if nt == 1 {
-        7.15 + comma_bonus
+        // Exact 1-word street + 1..3-digit house (`nums[0].1 <= 3`, no postcode possible):
+        // 3.0 + 1.2 + 0.6 + 0.25 + 2.00 = 7.05 (+ optional unit/leading-0/num_named/comma/single_place).
+        7.05 + extra_hn_bonus + if has_num_word { 0.50 } else { 0.0 } + comma_bonus + single_place_bonus
     } else {
-        8.55 + if state_abbr_mask != 0 { 0.20 } else { 0.0 }
+        // Exact >=2-word street + 1..3-digit house (`nums[0].1 <= 3`, no postcode `+1.5`, no `kind_town`):
+        // For `nt == 2 && dup_mask == 0 && after_comma_mask == 0`, exact max is 7.75 (`exact_name +0.70` and
+        // `place_hits <= 0.35 + city_named 0.10 = 0.45` are mutually exclusive); for `nt >= 3` or dup/comma,
+        // include `city_named` (+0.10) -> 7.95 + both_exact_and_place.
+        let base = if nt == 2 && dup_mask == 0 && after_comma_mask == 0 { 7.75 } else { 7.95 };
+        let both_exact_and_place = if dup_mask != 0 || after_comma_mask != 0 { 0.70 } else { 0.0 };
+        base + both_exact_and_place + extra_hn_bonus + if has_num_word { 0.50 } else { 0.0 } + extra_state
     };
     let mut top_cells: [(i32, i32, f32); 16] = [(0, 0, f32::NEG_INFINITY); 16];
     let mut n_top = 0usize;
@@ -3504,8 +4194,29 @@ fn run(
             None => s.ent_tokens(id, &mut toks, &mut cursor),
         };
         if can_early_exit && ci >= 16 && full && n_top >= p.limit {
-            let max_future_imp = (e.imp as f32 / 255.0 + if e.kind == 0 { 0.305 } else { 0.035 }).min(1.0);
-            if top_floor > max_non_imp_score + 2.5 * max_future_imp + 0.55 {
+            // Entries are sorted by `d.imp + type_bonus` (`kind==1` all share `0.03` and `tier == 0`), so once
+            // scanning streets on a numbered query (`!nums.is_empty()`), no later street can have higher `imp`,
+            // ties lose strictly on ascending `ent_id`, and POIs/places have strictly lower max non-imp scores by >= 1.25.
+            let tight_street = e.kind == 1 && !nums.is_empty() && !has_filter && unit.is_none();
+            let max_future_imp = (e.imp as f32 / 255.0
+                + if tight_street {
+                    0.0
+                } else if e.kind == 0 {
+                    0.305
+                } else {
+                    0.035
+                })
+            .min(1.0);
+            let can_break = if tight_street {
+                if pure_prefix_last {
+                    top_floor > max_non_imp_score + 2.5 * max_future_imp + 1e-5
+                } else {
+                    top_floor >= max_non_imp_score + 2.5 * max_future_imp - 2e-6
+                }
+            } else {
+                top_floor > max_non_imp_score + 2.5 * max_future_imp + 0.05
+            };
+            if can_break {
                 break;
             }
         }
@@ -3555,7 +4266,8 @@ fn run(
         }
         if let Some(b) = p.bbox {
             if e.nnum == 0 {
-                let (x, y) = (e.lon(), e.lat());
+                let unit = s.unit();
+                let (x, y) = (e.lon(unit), e.lat(unit));
                 if !crate::world::bbox_contains(b, x, y) {
                     continue;
                 }
@@ -3566,6 +4278,7 @@ fn run(
         let mut by_name = false;
         let (mut covered, mut exact) = (0u32, 0u32);
         let mut split_part = false;
+        let mut starts_first = false;
         let mut num_named = 0u32;
         // which query words a name names at all, exactly, non-typo (exact or live prefix), and via alternate names
         let (mut name_mask, mut exact_name_mask, mut clean_name_mask, mut alt_mask, mut alt_any_mask) = (0u32, 0u32, 0u32, 0u32, 0u32);
@@ -3585,6 +4298,9 @@ fn run(
                 }
                 if !already_alt {
                     for (k, &word) in num_word.iter().enumerate().take(32) {
+                        if e.kind == 1 && block_post_comma_num_named && (num_after_comma_mask & (1 << k)) != 0 {
+                            continue;
+                        }
                         if word == t && num_named & (1 << k) == 0 {
                             num_named |= 1 << k;
                             if j < nw && j < 32 {
@@ -3596,6 +4312,9 @@ fn run(
                     }
                     if j + 1 < nw.min(n) {
                         for (k, &(d, l)) in num_split.iter().enumerate().take(32) {
+                            if e.kind == 1 && block_post_comma_num_named && (num_after_comma_mask & (1 << k)) != 0 {
+                                continue;
+                            }
                             if d != NONE && d == t && l == toks[j + 1] && num_named & (1 << k) == 0 {
                                 num_named |= 1 << k;
                                 if j + 1 < 32 {
@@ -3641,6 +4360,9 @@ fn run(
                 }
                 if r >= 0.89 || (i == nt - 1 && pre > 0.0) {
                     clean_name_mask |= 1 << i;
+                    if j == 0 && i == 0 {
+                        starts_first = true;
+                    }
                 }
                 if j >= nw {
                     alt_any_mask |= 1 << i;
@@ -4011,13 +4733,40 @@ fn run(
             score -= 2.5;
         }
         if full_exact {
-            score += 0.6;
+            // On a single-word, digit-less, positionless live prefix (`"Mate"`, `"Mahara"`, `"Duc"`, `"Čukar"`),
+            // keep small settlements (`imp < 115`), partial multi-word names (`cov < 0.99`), and streets/POIs
+            // from burying major prefix cities purely via an exact-token bonus while major single-word cities
+            // (`imp >= 115 && cov >= 0.99`, e.g. Berlin/Paris/Oslo/Riga) still receive the full +0.60.
+            let single_live_pfx = nt == 1 && nums.is_empty() && p.lon.is_none() && last_prefix && !trailing_ws;
+            let damp_live_exact = single_live_pfx && (e.kind != 0 || e.imp < 115 || cov < 0.99);
+            score += if damp_live_exact { 0.05 } else { 0.6 };
             // An exact multi-word full-name match where every query word is an exact name word (e.g.
             // "Central Park", "Temple Bar", "Hyde Park") outranks `kind_town` entries that only match one
             // word via their admin area ("Yamashita Park" in Naka/Central Ward, "Park C" in Central Huron) (#38).
-            if partial.is_none() && nt >= 2 && (exact_name_mask & query_mask) == query_mask {
+            // Gate on `after_comma_mask == 0` so a street alt-name accidentally matching a post-comma city
+            // (`"Main Road 50, Gisborne"` in AU) never outranks the exact city match in NZ.
+            if partial.is_none() && nt >= 2 && after_comma_mask == 0 && (exact_name_mask & query_mask) == query_mask {
                 score += 0.7;
             }
+        } else if partial.is_none()
+            && p.lon.is_none()
+            && starts_first
+            && nt >= 2
+            && nums.is_empty()
+            && after_comma_mask == 0
+            && unmatched == 0
+            && e.kind == 0
+            && last_prefix
+            && !trailing_ws
+            && (clean_name_mask & query_mask) == query_mask
+        {
+            // Multi-word positionless live settlement prefix (`"New Gr"` -> `New Grove`, `"Crna B"` -> `Crna Bara`,
+            // `"Kuala G"` -> `Kuala Gris`, `"Suva R"` -> `Suva Reka`): prefer a place whose own name starts with and
+            // matches every typed word over a bigger city that borrows the first word from its state/country.
+            score += 0.55;
+        }
+        if starts_first && p.lon.is_none() && e.kind == 0 && nums.is_empty() && last_prefix && !trailing_ws && unmatched == 0 {
+            score += 0.15;
         }
         // exact city/district/locality match that is not already an exact display-name word (or appears repeatedly /
         // after a comma): "Hagener Straße, Hagen" beats "Hagener Straße" in Drolshagen, and "Hüttentalstraße,
@@ -4206,25 +4955,38 @@ fn run(
                 // the number itself, else one that begins with it ("12-16", "12a"), else a range on the house
                 // that holds it ("5" of "3-5", "7" of "3-9" on the same side), else, while it is still being
                 // typed, the first that begins so ("12" of "121")
+                let want_cjk_hao = p.q.contains('號') || p.q.contains('号');
                 let mut found: Option<(u32, f32, i32, i32)> = None;
+                let mut found_has_hao = false;
                 s.nums(&e, |i, h| {
                     if found.is_some_and(|f| f.1 >= 1.2) {
                         let same =
                             if h.n == u32::MAX { digits == 0 && eq_norm_num(h.rest, q) } else { h.n == lead && eq_norm_num(h.rest, rest) };
                         if same {
-                            places.push((i, h.x, h.y));
+                            let h_hao = h.rest.contains('號') || h.rest.contains('号');
+                            if want_cjk_hao && !found_has_hao && h_hao {
+                                if let Some((oi, _, ox, oy)) = found {
+                                    places.push((oi, ox, oy));
+                                }
+                                found = Some((i, 1.2, h.x, h.y));
+                                found_has_hao = true;
+                            } else {
+                                places.push((i, h.x, h.y));
+                            }
                         }
                         return same;
                     }
                     if h.n == u32::MAX {
                         if found.is_none() && eq_norm_num(h.rest, q) {
                             found = Some((i, 1.2, h.x, h.y));
+                            found_has_hao = h.rest.contains('號') || h.rest.contains('号');
                         }
                         return found.is_none_or(|f| f.1 >= 1.2);
                     }
                     if h.n == lead {
                         if eq_norm_num(h.rest, rest) {
                             found = Some((i, 1.2, h.x, h.y));
+                            found_has_hao = h.rest.contains('號') || h.rest.contains('号');
                             return true;
                         }
                         if found.is_none() {
@@ -4301,17 +5063,28 @@ fn run(
                         true
                     });
                 }
-                // Chile's numbers with a zero in front are text too, and "0355" is not the 355 found above. Without the zero they are found if there is no such house.
-                if s.meta.cc == "cl" && digits > 0 && (q.starts_with('0') || found.is_none_or(|f| f.1 < 1.2)) {
+                // Leading-zero house numbers (`"0355"`, `"012"`, `"07-06"`) are stored as text (`h.n == u32::MAX`)
+                // across all countries so leading zeros are never silently stripped. Prefer an exact leading-zero
+                // match over a stripped numeric twin (`1.25`), and fall back to a leading-zero entry (`0.8`) when
+                // the user omitted the zero (`"12"` -> `"012"`) and no plain house matched.
+                let want_zero_exact = digits > 0 && q.starts_with('0') && q.len() > 1;
+                let want_zero_fallback = digits > 0 && found.is_none() && (s.meta.cc == "cl" || e.nnum <= 2000);
+                if want_zero_exact || want_zero_fallback {
                     s.nums(&e, |i, h| {
-                        if h.n == u32::MAX && eq_norm_num(h.rest, q) {
-                            found = Some((i, 1.2, h.x, h.y));
-                            places.clear();
-                            return false;
-                        }
-                        if h.n == u32::MAX && found.is_none() && eq_norm_num(h.rest.trim_start_matches('0'), q) {
-                            found = Some((i, 0.8, h.x, h.y));
-                            places.clear();
+                        if h.n == u32::MAX {
+                            if want_zero_exact && eq_norm_num(h.rest, q) {
+                                found = Some((i, 1.25, h.x, h.y));
+                                places.clear();
+                                return false;
+                            }
+                            if want_zero_fallback
+                                && found.is_none()
+                                && h.rest.starts_with('0')
+                                && eq_norm_num(h.rest.trim_start_matches('0'), q)
+                            {
+                                found = Some((i, 0.8, h.x, h.y));
+                                places.clear();
+                            }
                         }
                         true
                     });
@@ -4338,12 +5111,13 @@ fn run(
                         });
                     }
                 }
-                // the unit's own point, where the map has one ("40/4" beside "4")
+                // the unit's own point, where the map has one ("40/4" beside "4", "1/25" beside "25", "07 D7" beside "07"):
+                // strictly prefer the literal unit match over a bare-number fallback on another street.
                 if let Some((_, whole)) = unit.as_ref().filter(|(house, _)| house == q) {
                     s.nums(&e, |i, h| {
-                        let same = h.n != u32::MAX && h.text().chars().filter(|c| *c != ' ').flat_map(char::to_lowercase).eq(whole.chars());
+                        let same = h.text().chars().filter(|c| *c != ' ').flat_map(char::to_lowercase).eq(whole.chars());
                         if same {
-                            found = Some((i, 1.2, h.x, h.y));
+                            found = Some((i, 1.45, h.x, h.y));
                             places.clear();
                         }
                         !same
@@ -4365,9 +5139,10 @@ fn run(
                     }
                 }
                 if let Some((mut i, bonus, mut x, mut y)) = found {
+                    let unit = s.unit();
                     // of several places the one nearest to the centre of the map
                     if let (Some((lon, lat, kx, _)), false) = (pos_geo, places.is_empty()) {
-                        let far = |x: i32, y: i32| metres_kx(lon, lat, x as f64 / UNIT, y as f64 / UNIT, kx);
+                        let far = |x: i32, y: i32| metres_kx(lon, lat, x as f64 / unit, y as f64 / unit, kx);
                         for p in places.iter_mut() {
                             if far(p.1, p.2) < far(x, y) {
                                 std::mem::swap(&mut p.0, &mut i);
@@ -4388,12 +5163,13 @@ fn run(
                 }
                 if want_interp {
                     type NumPt = (u32, i32, i32);
+                    let max_span_units = 2 * s.coord_scale() as i64;
                     let bracket = |lo: Option<NumPt>, hi: Option<NumPt>| -> Option<(NumPt, NumPt)> {
                         let (l, h) = (lo?, hi?);
                         let span = h.0.saturating_sub(l.0);
                         let dx = (h.1 as i64 - l.1 as i64).abs();
                         let dy = (h.2 as i64 - l.2 as i64).abs();
-                        (span > 0 && span <= 100 && dx <= 200_000 && dy <= 200_000).then_some((l, h))
+                        (span > 0 && span <= 100 && dx <= max_span_units && dy <= max_span_units).then_some((l, h))
                     };
                     if let Some((lo, hi)) = bracket(same_lo, same_hi).or_else(|| bracket(any_lo, any_hi)) {
                         let t = (lead - lo.0) as f64 / (hi.0 - lo.0) as f64;
@@ -4447,12 +5223,14 @@ fn run(
                 missing += 1;
             }
         }
-        // "Calle 13 19" is house 19 of Calle 13, not house 13 of Calle 19, and "1948 Road 4200" is house 1948.
+        // "Calle 13 19" / "Rua 25 de Abril 17" / "Carrer 21 113" / "شارع 22 685" is street number first and house
+        // number second; "1948 Road 4200" is house 1948 first. Penalize swapping street and house numbers strongly
+        // enough that another city's swapped street cannot win.
         if num != NONE && num_named != 0 {
             let street_k = num_named.trailing_zeros() as usize;
-            let street_first = langs & (text::ES | text::PT) != 0;
+            let street_first = langs & (text::ES | text::PT | text::IT | text::AR) != 0;
             if (street_first && house_k < street_k) || (langs & text::EN != 0 && !street_first && street_k < house_k) {
-                score -= 0.15;
+                score -= 0.65;
             }
         }
         // "Corso Cavour 33, Verona" is in the city of Verona before Zevio, which lies in the province of Verona. Only
@@ -4473,8 +5251,9 @@ fn run(
             }
             score -= 0.4 * unmatched as f32;
         }
+        let unit = s.unit();
         if let Some(b) = p.bbox {
-            let (fx, fy) = (hx as f64 / UNIT, hy as f64 / UNIT);
+            let (fx, fy) = (hx as f64 / unit, hy as f64 / unit);
             if !crate::world::bbox_contains(b, fx, fy) {
                 continue;
             }
@@ -4594,17 +5373,17 @@ fn run(
             // near the centre of the map first: use exact house coordinates for houses, and nearest point on the
             // bounding box for streets so long highways/avenues are not penalized by a far centroid
             let (px, py) = if is_house {
-                (hx as f64 / UNIT, hy as f64 / UNIT)
+                (hx as f64 / unit, hy as f64 / unit)
             } else if e.kind == 1 {
                 if let Some([w, n, ea, s]) = hot.map_or(e.ext, |h| h.street_ext(&e)) {
-                    let (lo_x, hi_x) = if w <= ea { (w as f64 / UNIT, ea as f64 / UNIT) } else { (ea as f64 / UNIT, w as f64 / UNIT) };
-                    let (lo_y, hi_y) = if s <= n { (s as f64 / UNIT, n as f64 / UNIT) } else { (n as f64 / UNIT, s as f64 / UNIT) };
+                    let (lo_x, hi_x) = if w <= ea { (w as f64 / unit, ea as f64 / unit) } else { (ea as f64 / unit, w as f64 / unit) };
+                    let (lo_y, hi_y) = if s <= n { (s as f64 / unit, n as f64 / unit) } else { (n as f64 / unit, s as f64 / unit) };
                     (lon.clamp(lo_x, hi_x), lat.clamp(lo_y, hi_y))
                 } else {
-                    (e.lon(), e.lat())
+                    (e.lon(unit), e.lat(unit))
                 }
             } else {
-                (e.lon(), e.lat())
+                (e.lon(unit), e.lat(unit))
             };
             let km = metres_kx(lon, lat, px, py, kx) / 1000.0;
             score += 2.0 / (1.0 + km as f32 / 3.0);
@@ -4643,7 +5422,7 @@ fn run(
             let mut overlap_idx = 0usize;
             let mut overlaps = 0usize;
             for (idx, c) in top_cells[..n_top].iter().enumerate() {
-                if metres(c.0 as f64 / UNIT, c.1 as f64 / UNIT, hx as f64 / UNIT, hy as f64 / UNIT) < 800.0 {
+                if metres(c.0 as f64 / unit, c.1 as f64 / unit, hx as f64 / unit, hy as f64 / unit) < 800.0 {
                     overlaps += 1;
                     overlap_idx = idx;
                 }
@@ -4677,7 +5456,7 @@ fn run(
             misspelled.push((damped, every_word));
         }
         // (its other places in the list only when they are not next to it)
-        let apart = |x: i32, y: i32| metres(hx as f64 / UNIT, hy as f64 / UNIT, x as f64 / UNIT, y as f64 / UNIT) >= 400.0;
+        let apart = |x: i32, y: i32| metres(hx as f64 / unit, hy as f64 / unit, x as f64 / unit, y as f64 / unit) >= 400.0;
         for &(num, x, y) in places.iter().filter(|p| num != NONE && apart(p.1, p.2)) {
             hits.push((
                 RankedHit { hit: Hit { shard, ent: id, num, interp, score: score - 0.001, x, y }, flags: hflags },
@@ -4743,6 +5522,7 @@ fn run(
     let mut out: Vec<RankedHit> = Vec::with_capacity(p.limit);
     // (name, 0 for a house on a street else NONE, x, y, kind, tier, index in `out`)
     let mut kept: Vec<(u32, u32, i32, i32, u8, i8, usize)> = Vec::new();
+    let unit = s.unit();
     let mut push_dedup = |slice: &[(RankedHit, u32, u8, i8)]| {
         for &(r, name, kind, tier) in slice {
             let h = r.hit;
@@ -4753,7 +5533,7 @@ fn run(
             }
             let name = if s.v4 && name == NONE { s.ent_name(h.ent) } else { name };
             let near_hit = |k: &(u32, u32, i32, i32, u8, i8, usize)| {
-                metres(k.2 as f64 / UNIT, k.3 as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 400.0
+                metres(k.2 as f64 / unit, k.3 as f64 / unit, h.x as f64 / unit, h.y as f64 / unit) < 400.0
             };
             if let Some(k) = kept.iter_mut().find(|k| k.0 == name && k.4 == kind && (k.1 == NONE) == !h.is_street_house() && near_hit(k)) {
                 // (only an accessory is replaced)

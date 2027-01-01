@@ -5,7 +5,7 @@
 //! shards around the centre of the map, and to the countries of the places its words name ("Marienplatz
 //! München" asked from Vienna goes to Germany). With a map position the shards are asked in steps, nearest
 //! first, and the search ends as soon as one has an answer with every word (`search_view`).
-use crate::format::{Shard, ATYPE, CELL, NONE, UNIT};
+use crate::format::{Shard, ATYPE, NONE};
 use crate::memo::Memo;
 use crate::search::{self, Hit, Query};
 use crate::stage::{self, Stage};
@@ -66,22 +66,24 @@ pub fn view_km(lat: f64, zoom: Option<f64>) -> f64 {
 
 /// With a view zoomed in to a town or closer, answers farther than `FAR_FACTOR` times its reach lose
 /// `FAR_PENALTY` of their score.
-fn push_back_far(p: &Query, lon: f64, lat: f64, hits: &mut [Hit]) {
+fn push_back_far(shards: &[Arc<Shard>], p: &Query, lon: f64, lat: f64, hits: &mut [Hit]) {
     if p.zoom.unwrap_or(10.0) < FAR_ZOOM {
         return;
     }
     let reach = view_km(lat, p.zoom).max(MIN_REACH_KM);
     for h in hits.iter_mut() {
-        if search::metres(lon, lat, h.x as f64 / UNIT, h.y as f64 / UNIT) / 1000.0 > reach * FAR_FACTOR {
+        let unit = shards[h.shard as usize].unit();
+        if search::metres(lon, lat, h.x as f64 / unit, h.y as f64 / unit) / 1000.0 > reach * FAR_FACTOR {
             h.score -= FAR_PENALTY;
         }
     }
 }
 
 /// Whether the best answer so far is near enough to end the search: within one and a half times the view's reach.
-fn strong(hits: &[Hit], lon: f64, lat: f64, reach: f64) -> bool {
+fn strong(shards: &[Arc<Shard>], hits: &[Hit], lon: f64, lat: f64, reach: f64) -> bool {
     let Some(best) = hits.iter().max_by(|a, b| a.score.total_cmp(&b.score)) else { return false };
-    search::metres(lon, lat, best.x as f64 / UNIT, best.y as f64 / UNIT) / 1000.0 <= reach * 1.5
+    let unit = shards[best.shard as usize].unit();
+    search::metres(lon, lat, best.x as f64 / unit, best.y as f64 / unit) / 1000.0 <= reach * 1.5
 }
 
 /// A house already in a reverse answer (one house can have several points in a shard).
@@ -90,8 +92,8 @@ struct HouseSeen {
     name: u32,
     num: String,
     osm: Option<(u8, u64)>,
-    x: i32,
-    y: i32,
+    lon: f64,
+    lat: f64,
 }
 
 pub struct World {
@@ -413,12 +415,13 @@ impl World {
     /// `guess()` for knowing every word as typed. `extra` carries country shards already identified by
     /// searching `world.idx`, and `world_has_settlement` records whether those hits include a real
     /// settlement (`kind == 0`, `imp >= 0.25`) rather than only a tiny hamlet or POI.
-    fn route(&self, p: &Query, extra: &[usize], world_has_settlement: bool) -> (Vec<usize>, usize) {
+    fn route(&self, p: &Query, extra: &[usize], world_has_settlement: bool) -> (Vec<usize>, usize, Vec<usize>) {
         if self.shards.len() == 1 {
-            return (vec![0], 0);
+            return (vec![0], 0, Vec::new());
         }
         let mut picked: Vec<usize> = Vec::new();
         let mut guessed = 0;
+        let mut guess_pool: Vec<usize> = Vec::new();
         let pick = |i: usize, picked: &mut Vec<usize>| {
             if !picked.contains(&i) && Some(i) != self.world {
                 picked.push(i)
@@ -469,13 +472,29 @@ impl World {
         // Also augment with `guess()` when a query carries a number (e.g. "Marktplatz 1", "Dorfstraße 1",
         // "Bahnhofstraße 1", "Station Road 1") and `world.idx` only matched a tiny hamlet/neighbourhood or
         // POI rather than a real city/town/village, or on cityless leading-house-number prefix queries.
+        // Compute top-12 once so `search_traced` can expand into the remaining pool without re-running Bloom/dict scoring
+        // while still allowing `pass1_saturated` to skip Pass 2 on native-street-kind queries.
         if picked.is_empty() {
-            self.guess(p).into_iter().for_each(|i| pick(i, &mut picked));
+            guess_pool = self.guess_ranked(p, 12);
+            guess_pool.iter().take(6).copied().for_each(|i| pick(i, &mut picked));
             guessed = picked.len();
-        } else if (has_digit && !has_settlement) || cityless_hn_prefix {
+        } else if cityless_hn_prefix {
+            picked.truncate(2);
+            guess_pool = self.guess_ranked(p, 12);
+            for &i in &guess_pool {
+                if picked.len() >= 6 {
+                    break;
+                }
+                pick(i, &mut picked);
+            }
+            // All shards on a cityless live house-number prefix (`"30 North St"`, `"200 General G"`) run
+            // exact-only (`typos: false`), preventing costly Pass-2 typo scans on incidental town namesakes.
+            guessed = picked.len();
+        } else if has_digit && !has_settlement {
             picked.truncate(2);
             let before = picked.len();
-            for i in self.guess(p) {
+            guess_pool = self.guess_ranked(p, 12);
+            for &i in &guess_pool {
                 if picked.len() >= 6 {
                     break;
                 }
@@ -488,10 +507,15 @@ impl World {
         if picked.is_empty() && self.world.is_none() && p.typos {
             picked = self.fallback_shards(p);
         }
+        // Skip `world.idx` upfront on cityless leading-house-number queries (`"30 North St"`, `"200 General G"`):
+        // `world.idx` holds neither streets nor house numbers.
+        let leading_hn = !p.q.contains(',') && starts_with_house_num(&p.q);
         if let Some(w) = self.world {
-            picked.insert(0, w);
+            if !leading_hn || picked.is_empty() {
+                picked.insert(0, w);
+            }
         }
-        (picked, guessed)
+        (picked, guessed, guess_pool)
     }
 
     pub fn search(&self, p: &Query) -> Vec<Hit> {
@@ -645,7 +669,10 @@ impl World {
                     .map(|(idx, _)| idx)
                     .collect();
                 if !matched.is_empty() {
-                    let sq = Query { q: stripped.to_string(), ..p.clone() };
+                    // The comma before the stripped country qualifier means the remaining phrase is a completed
+                    // name, never a live prefix (e.g. `"Suolati, Finland"` -> `"Suolati "` runs full typo matching
+                    // for `"Suolahti"` instead of prefix-matching street `"Suolatie"`).
+                    let sq = Query { q: format!("{stripped} "), ..p.clone() };
                     let mut probed = Vec::new();
                     let mut probed_full = false;
                     for &i in &matched {
@@ -737,13 +764,15 @@ impl World {
                                     let drop_k = unknown[0];
                                     let dropped = &sw[drop_k];
                                     if dropped.chars().count() >= 3 {
-                                        let kept_q: String = sw
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|&(k, _)| k != drop_k)
-                                            .map(|(_, w)| w.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join(" ");
+                                        let kept_q = format!(
+                                            "{} ",
+                                            sw.iter()
+                                                .enumerate()
+                                                .filter(|&(k, _)| k != drop_k)
+                                                .map(|(_, w)| w.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(" ")
+                                        );
                                         let rq = Query { q: kept_q, typos: false, limit: p.limit.max(10), ..sq.clone() };
                                         let (rh, _) = search::search_memo(s, i as u16, &rq, Some(&self.memo));
                                         for h in rh {
@@ -797,7 +826,7 @@ impl World {
                     }
                     if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
                         if lon.is_finite() && lat.is_finite() {
-                            push_back_far(p, lon, lat, &mut all_hits);
+                            push_back_far(&self.shards, p, lon, lat, &mut all_hits);
                         }
                     }
                     return (self.merge(p, all_hits), matched);
@@ -826,12 +855,15 @@ impl World {
         let mut world_hits: Option<Vec<Hit>> = None;
         let mut world_ccs: Vec<usize> = Vec::new();
         let mut world_has_settlement = false;
-        if let Some(w) = self.world.filter(|_| self.shards.len() > 1) {
+        // Skip `world.idx` upfront on cityless leading-house-number queries (`"30 North St"`, `"200 General G"`):
+        // `world.idx` holds neither streets nor house numbers and walking wide prefixes (`st*`) wastes 40-60 ms warm
+        // and hundreds of ms under 512M caps.
+        if let Some(w) = self.world.filter(|_| self.shards.len() > 1 && !leading_hn) {
             self.asked[w].fetch_add(1, Relaxed);
-            let wh = if world_exact_only {
-                search::search_memo_exact(&self.shards[w], w as u16, p, Some(&self.memo)).0
+            let (wh, wh_full) = if world_exact_only {
+                search::search_memo_exact(&self.shards[w], w as u16, p, Some(&self.memo))
             } else {
-                search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo)).0
+                search::search_memo(&self.shards[w], w as u16, p, Some(&self.memo))
             };
             let g = &self.shards[w];
             for h in wh.iter().take(5) {
@@ -852,9 +884,29 @@ impl World {
                     }
                 }
             }
+            // Fast path for positionless, digit-less, comma-less settlement & town-prefix queries (`"Arat"`,
+            // `"Gost"`, `"Santa María d"`, `"New Ma"`): `world.idx` already indexes every city/town/village/hamlet
+            // worldwide. When it already filled `p.limit` with strong `kind == 0` settlements (`score >= 5.0`) and
+            // no query word is a street kind, answer directly from `world.idx` without faulting 6 giant country shards.
+            if p.bbox.is_none()
+                && p.filter.is_none()
+                && !has_digit
+                && !p.q.contains(',')
+                && p.limit > 0
+                && wh_full
+                && wh.len() >= p.limit
+                && wh.last().is_some_and(|h| h.score >= 5.0)
+                && wh.iter().all(|h| g.ent(h.ent).kind == 0)
+            {
+                let qwords = search::words_of(&p.q, 0);
+                let has_kind = qwords.iter().any(|qw| crate::text::is_street_kind(qw, crate::text::ALL_LANGS));
+                if !has_kind && !qwords.is_empty() {
+                    return (self.merge(p, wh), vec![w]);
+                }
+            }
             world_hits = Some(wh);
         }
-        let (shards, guessed) = self.route(p, &world_ccs, world_has_settlement);
+        let (shards, guessed, guess_pool) = self.route(p, &world_ccs, world_has_settlement);
         let mut guessed_any = guessed > 0;
         let (mut hits, mut asked, mut any_full) = self.ask(p, &shards, guessed, world_hits);
         let allow_houses = p.filter.as_deref().is_none_or(Filter::allows_house_number);
@@ -885,11 +937,42 @@ impl World {
                 }
             }
         }
-        // For cityless, bias-less house-numbered prefix queries (e.g. "19 Rue Philipp", "77 Nazim Ga") that
-        // routed via `guess()` (`guessed > 0`), if the first 6 largest shards yielded fewer than `p.limit.min(5)`
-        // house hits, probe additional matching shards up to 18 with early stop. Never triggers on `layer=street`,
-        // high `limit`, digits-only/single-char noise, or `named()` fallback retries.
         let has_text_word = search::words_of(&p.q, 0).iter().any(|w| !w.as_bytes()[0].is_ascii_digit() && w.len() >= 2);
+        // Also rescue small-country comma-qualified full addresses (`"Johan Sebastian Bach 611, Ciudad de la Costa"`,
+        // `"Rua 25 de Abril 17, Piçarras"`, `"Colón 432, Melo"`, `"6th Street East 14, Trincity"`) when the initial
+        // shards yielded zero full house hits or only a weak partial/typo match (`score < 5.0`): probe up to 18 shards,
+        // early-stopping on the first strong full exact house match (`score >= 5.5`).
+        let still_missing_house = allow_houses
+            && has_digit
+            && (hits.is_empty() || !any_full || hits.first().is_some_and(|h| h.score < 5.0 || self.hit_missing_house(p, h)));
+        if allow_houses && has_digit && has_text_word && p.q.contains(',') && still_missing_house && self.shards.len() > 6 {
+            let pool = if !guess_pool.is_empty() { guess_pool.clone() } else { self.guess_ranked(p, 18) };
+            let extra: Vec<usize> = pool.into_iter().filter(|i| !asked.contains(i)).collect();
+            let plain = Query { typos: false, ..p.clone() };
+            let mut added = false;
+            for i in extra {
+                asked.push(i);
+                self.asked[i].fetch_add(1, Relaxed);
+                let (h, f) = search::search_memo(&self.shards[i], i as u16, &plain, Some(&self.memo));
+                if !h.is_empty() {
+                    let found_house = f && h.first().is_some_and(|x| x.score >= 5.5 && !self.hit_missing_house(p, x));
+                    any_full |= f;
+                    hits.extend(h);
+                    added = true;
+                    if found_house {
+                        break;
+                    }
+                }
+            }
+            if added {
+                hits = self.merge(p, hits);
+            }
+        }
+        // For cityless, bias-less house-numbered prefix queries (e.g. "19 Rue Philipp", "29 Mink", "2208 Nicara")
+        // that routed via `guess()` (`guessed > 0`), probe additional candidate shards from `guess_pool` (zero
+        // second `guess_ranked` scan) when the first 6 yielded fewer than `target` distinct-street strong house
+        // hits (`score >= 6.4`), bounded to 14 total shards on specific prefixes (`last_tok_len >= 4`) and 10 on
+        // shorter prefixes so broad short-tail prefixes stay fast.
         if allow_houses && guessed > 0 && has_digit && has_text_word && !p.q.contains(',') && self.shards.len() > 6 {
             let is_house_hit = |h: &Hit| -> bool {
                 h.is_street_house() || {
@@ -907,9 +990,31 @@ impl World {
                 }
             };
             let target = p.limit.min(5);
-            let mut house_hits = hits.iter().filter(|h| is_house_hit(h)).count();
-            if target > 0 && house_hits < target {
-                let extra: Vec<usize> = self.guess_ranked(p, 18).into_iter().filter(|i| !asked.contains(i)).collect();
+            let mut distinct_strong: Vec<String> = Vec::with_capacity(8);
+            let mut distinct_any: Vec<String> = Vec::with_capacity(8);
+            let mut nbuf = String::new();
+            for h in &hits {
+                if is_house_hit(h) {
+                    let s = &self.shards[h.shard as usize];
+                    let e = s.ent(h.ent);
+                    let nm = if e.name != NONE { s.strs().get(e.name, &mut nbuf).to_lowercase() } else { String::new() };
+                    if !nm.is_empty() {
+                        if !distinct_any.contains(&nm) {
+                            distinct_any.push(nm.clone());
+                        }
+                        if h.score >= 6.0 && !distinct_strong.contains(&nm) {
+                            distinct_strong.push(nm);
+                        }
+                    }
+                }
+            }
+            let last_tok_len = search::words_of(&p.q, 0).last().map_or(0, |w| w.chars().count());
+            let specific_pfx = last_tok_len >= 4;
+            let need_more = target > 0 && (distinct_any.len() < 3 || (specific_pfx && distinct_strong.len() < target));
+            if need_more {
+                let max_extra = if specific_pfx { 10 } else { 8 };
+                let pool = if !guess_pool.is_empty() { guess_pool } else { self.guess_ranked(p, max_extra) };
+                let extra: Vec<usize> = pool.into_iter().take(max_extra).filter(|i| !asked.contains(i)).collect();
                 let plain = Query { typos: false, ..p.clone() };
                 let mut added = false;
                 for i in extra {
@@ -918,10 +1023,24 @@ impl World {
                     let (h, f) = search::search_memo(&self.shards[i], i as u16, &plain, Some(&self.memo));
                     if !h.is_empty() {
                         any_full |= f;
-                        house_hits += h.iter().filter(|x| is_house_hit(x)).count();
+                        for x in &h {
+                            if is_house_hit(x) {
+                                let s = &self.shards[x.shard as usize];
+                                let e = s.ent(x.ent);
+                                let nm = if e.name != NONE { s.strs().get(e.name, &mut nbuf).to_lowercase() } else { String::new() };
+                                if !nm.is_empty() {
+                                    if !distinct_any.contains(&nm) {
+                                        distinct_any.push(nm.clone());
+                                    }
+                                    if x.score >= 6.0 && !distinct_strong.contains(&nm) {
+                                        distinct_strong.push(nm);
+                                    }
+                                }
+                            }
+                        }
                         hits.extend(h);
                         added = true;
-                        if house_hits >= target {
+                        if (specific_pfx && distinct_strong.len() >= target) || (!specific_pfx && distinct_any.len() >= target) {
                             break;
                         }
                     }
@@ -1090,13 +1209,16 @@ impl World {
                 if Some(i) != self.world && in_bbox(i) {
                     ask(i, p, &mut asked, &mut hits, &mut full);
                     if full {
-                        push_back_far(p, lon, lat, &mut hits);
+                        push_back_far(&self.shards, p, lon, lat, &mut hits);
                         return (self.merge(p, hits), asked);
                     }
                 }
             }
         }
-        let far = |h: &Hit| search::metres(lon, lat, h.x as f64 / UNIT, h.y as f64 / UNIT) / 1000.0 > reach;
+        let far = |h: &Hit| {
+            let unit = self.shards[h.shard as usize].unit();
+            search::metres(lon, lat, h.x as f64 / unit, h.y as f64 / unit) / 1000.0 > reach
+        };
         let digits = p.q.chars().any(|c| c.is_ascii_digit() || matches!(c, '０'..='９'));
         // the countries around the centre first (Liechtenstein, too, not only its neighbours), and the next when the
         // view reaches well into it: when one has an
@@ -1112,7 +1234,7 @@ impl World {
                 self.asked[i].fetch_add(1, Relaxed);
                 let (h, f, t) = search::search_typed(&self.shards[i], i as u16, p, Some(&self.memo));
                 full |= f && !h.is_empty();
-                typed |= t && !h.is_empty() && strong(&h, lon, lat, reach);
+                typed |= t && !h.is_empty() && strong(&self.shards, &h, lon, lat, reach);
                 hits.extend(h);
             }
         }
@@ -1154,7 +1276,7 @@ impl World {
             }
             ask(i, p, &mut asked, &mut hits, &mut full);
         }
-        if !full || !strong(&hits, lon, lat, reach) {
+        if !full || !strong(&self.shards, &hits, lon, lat, reach) {
             for &(_, i) in near.iter().take(STAGE2_NEAR) {
                 ask(i, p, &mut asked, &mut hits, &mut full);
             }
@@ -1172,7 +1294,7 @@ impl World {
             }
             if !full && p.typos {
                 let as_typed = asked[as_typed_from..].to_vec();
-                push_back_far(p, lon, lat, &mut hits);
+                push_back_far(&self.shards, p, lon, lat, &mut hits);
                 hits = self.merge(p, hits);
                 (hits, _) = self.ask_misspelled(p, hits, &mut asked, |i| as_typed.contains(&i));
                 if !hits.is_empty() {
@@ -1185,7 +1307,7 @@ impl World {
                 ask(i, p, &mut asked, &mut hits, &mut full);
             }
         }
-        push_back_far(p, lon, lat, &mut hits);
+        push_back_far(&self.shards, p, lon, lat, &mut hits);
         (self.merge(p, hits), asked)
     }
 
@@ -1255,10 +1377,12 @@ impl World {
                 }
             }
         }
-        type GuessRank = (bool, bool, bool, bool, bool, u64, u64, usize);
-        // (pc_match, native_kind, street_num_match, hn_match, exact_last, rank, entries, shard_idx)
+        type GuessRank = (bool, bool, bool, bool, bool, bool, u64, u64, usize);
+        // (pc_match, native_kind, hn_pair_match, street_num_match, hn_match, exact_last, rank, entries, shard_idx)
         let mut known: Vec<GuessRank> = Vec::new();
-        let eval_shard = |i: usize, native_kind: bool, known: &mut Vec<GuessRank>| {
+        let mut pair_ids: Vec<u32> = Vec::new();
+        let mut pair_bytes_budget: usize = 384 * 1024;
+        let mut eval_shard = |i: usize, native_kind: bool, known: &mut Vec<GuessRank>| {
             let s = &self.shards[i];
             let langs = s.effective_langs();
             let mode = crate::text::PostcodeMode::of(&s.meta.cc, &p.q);
@@ -1456,12 +1580,13 @@ impl World {
             if all {
                 let mut max_adm_bytes = 0u64;
                 let mut min_post = u64::MAX;
+                let mut best_range: Option<(u32, u32)> = None;
                 for &(lo, hi) in &ranges[..n_ranges] {
                     let hi_cap = hi.min(lo.saturating_add(8));
                     let mut ab = 0u64;
                     // On cityless leading-house-number street prefix queries, skip `AdmWords`/`AdmMemOff`
-                    // (362 MiB section): admin-place size is irrelevant for street prefixes and avoids
-                    // faulting cold `AdmWords` pages across dozens of shards under 512M caps.
+                    // (362 MiB section), and for wide prefixes (`hi - lo > 32`) estimate posting weight from
+                    // prefix width instead of faulting cold `PostOff` pages across dozens of shards under 512M caps.
                     if !leading_hn {
                         let aw = s.adm_with(lo, hi_cap);
                         for &entry in aw.iter().take(16) {
@@ -1469,8 +1594,15 @@ impl World {
                         }
                         max_adm_bytes = max_adm_bytes.max(ab);
                     }
-                    let pb = (s.post_bytes(lo, hi_cap) as u64).max(ab);
-                    min_post = min_post.min(pb);
+                    let pb = if leading_hn && hi.saturating_sub(lo) > 32 {
+                        ((hi - lo) as u64).saturating_mul(64)
+                    } else {
+                        (s.post_bytes(lo, hi_cap) as u64).max(ab)
+                    };
+                    if pb < min_post {
+                        min_post = pb;
+                        best_range = Some((lo, hi));
+                    }
                 }
                 // Prioritise shards that actually contain a queried postcode (via `\x1f<pc>` on v0.2.4+ shards or
                 // `place=postcode` dictionary entries on all shards) so small countries like LU/CH/AT/EE/LV/LT are
@@ -1494,37 +1626,102 @@ impl World {
                     }
                 }
                 // For multi-number street prefixes like `"4 168 So"` (`168 Sokak`) or `"9001 150 Stre"` (`150 Street`),
-                // prioritise shards whose dictionary actually indexes the second number as a street name word.
+                // prioritise shards whose dictionary actually indexes the second number as a street name word, and let
+                // it compete as the rarest street range for exact `\x1e<hn>` intersection below.
                 let mut street_num_match = false;
                 if parsed.nums.len() >= 2 {
                     let (n2, _) = &parsed.nums[1];
-                    if s.may_have_word(n2) && dict.find(n2).is_some() {
-                        street_num_match = true;
+                    if s.may_have_word(n2) {
+                        if let Some(n2_id) = dict.find(n2) {
+                            street_num_match = true;
+                            let pb = s.post_bytes(n2_id, n2_id + 1) as u64;
+                            if pb > 0 && pb < min_post {
+                                min_post = pb;
+                                best_range = Some((n2_id, n2_id + 1));
+                            }
+                        }
                     }
                 }
-                // For rare/suffixed leading house numbers (`>= 3` digits or letter/slash/dash like `19b`, `10a`,
-                // `1/14`, `0575`, `402`, `746`, `2208`, `5891`), boost shards that actually index `\x1e<norm_hn>`
-                // (positive boost only, so mega-shards or older shards without `\x1e` are never rejected).
+                // Check `\x1e<norm_hn>` existence for rare/suffixed house numbers (`hn_match`) AND, on selective
+                // cityless leading-house-number prefixes (`min_post <= 16 KB`), verify via an O(k) two-pointer merge
+                // in `PostData` (zero entity/string faults) whether the rarest street word/prefix actually intersects
+                // `\x1e<norm_hn>` (`hn_pair_match`). This lifts true matches in smaller shards (`nl`, `dk`, `uy`, `ro`,
+                // `ca`, `nz`, `tr`, `br`, `ar`) directly into the top slots ahead of bigger shards with 0 matching houses.
                 let mut hn_match = false;
-                if leading_hn {
-                    let check_hn = |raw: &str| -> bool {
+                let mut hn_pair_match = false;
+                let mut primary_hn_id: Option<u32> = None;
+                if leading_hn || (p.q.contains(',') && !parsed.nums.is_empty()) {
+                    let find_hn = |raw: &str| -> Option<u32> {
                         let norm = crate::build::norm_num(raw);
                         if norm.is_empty() || norm.len() > 16 {
-                            return false;
+                            return None;
                         }
                         let mut key = [0u8; 20];
                         key[0] = 0x1e;
                         key[1..1 + norm.len()].copy_from_slice(norm.as_bytes());
-                        std::str::from_utf8(&key[..1 + norm.len()]).is_ok_and(|ks| s.may_have_word(ks) && dict.find(ks).is_some())
+                        std::str::from_utf8(&key[..1 + norm.len()]).ok().and_then(|ks| s.may_have_word(ks).then(|| dict.find(ks)).flatten())
                     };
                     if let Some((_, whole)) = parsed.unit.as_ref() {
-                        hn_match = check_hn(whole);
+                        if let Some(hid) = find_hn(whole) {
+                            hn_match = true;
+                            primary_hn_id = Some(hid);
+                        }
+                    }
+                    if primary_hn_id.is_none() {
+                        if let Some((q0, _)) = parsed.nums.first() {
+                            primary_hn_id = find_hn(q0);
+                        }
                     }
                     if !hn_match {
-                        if let Some((q, digits)) = parsed.nums.first() {
+                        for (q, digits) in &parsed.nums {
                             let is_rare = *digits >= 3 || q.len() > *digits || q.starts_with('0');
-                            if is_rare {
-                                hn_match = check_hn(q);
+                            if is_rare && find_hn(q).is_some() {
+                                hn_match = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if leading_hn && pair_bytes_budget > 0 {
+                    if let (Some((r_lo, r_hi)), Some(hn_id)) = (best_range, primary_hn_id) {
+                        let hn_pb = s.post_bytes(hn_id, hn_id + 1);
+                        if r_hi > r_lo
+                            && r_hi.saturating_sub(r_lo) <= 32
+                            && min_post <= 16_384
+                            && hn_pb > 0
+                            && hn_pb <= 96 * 1024
+                            && hn_pb <= pair_bytes_budget
+                        {
+                            pair_bytes_budget = pair_bytes_budget.saturating_sub(hn_pb + min_post as usize);
+                            pair_ids.clear();
+                            let (po, pd) = s.post_slices();
+                            for wid in r_lo..r_hi {
+                                Shard::walk_postings_raw(po, pd, wid, |e| {
+                                    pair_ids.push(e);
+                                    pair_ids.len() < 2048
+                                });
+                                if pair_ids.len() >= 2048 {
+                                    break;
+                                }
+                            }
+                            if !pair_ids.is_empty() {
+                                pair_ids.sort_unstable();
+                                pair_ids.dedup();
+                                let max_e = pair_ids[pair_ids.len() - 1];
+                                let mut pi = 0usize;
+                                Shard::walk_postings_raw(po, pd, hn_id, |e| {
+                                    if e > max_e {
+                                        return false;
+                                    }
+                                    while pi < pair_ids.len() && pair_ids[pi] < e {
+                                        pi += 1;
+                                    }
+                                    if pi < pair_ids.len() && pair_ids[pi] == e {
+                                        hn_pair_match = true;
+                                        return false;
+                                    }
+                                    pi < pair_ids.len()
+                                });
                             }
                         }
                     }
@@ -1533,7 +1730,7 @@ impl World {
                     min_post = 0;
                 }
                 let rank = max_adm_bytes.min(100_000).saturating_add(min_post.saturating_mul(16));
-                known.push((pc_match, native_kind, street_num_match, hn_match, exact_last, rank, s.meta.entries, i));
+                known.push((pc_match, native_kind, hn_pair_match, street_num_match, hn_match, exact_last, rank, s.meta.entries, i));
             }
         };
         if !native_idxs.is_empty() {
@@ -1560,7 +1757,7 @@ impl World {
             }
         }
         known.sort_unstable_by(|a, b| b.cmp(a));
-        known.iter().take(max_shards).map(|&(_, _, _, _, _, _, _, i)| i).collect()
+        known.iter().take(max_shards).map(|&(_, _, _, _, _, _, _, _, i)| i).collect()
     }
 
     /// Relaxed Bloom + postcode shard guess used only when exact all-word routing failed (e.g. a town written
@@ -1817,9 +2014,12 @@ impl World {
         let s = &self.shards[h.shard as usize];
         let e = s.ent(h.ent);
         // Bare street hits missing a queried house number always trigger fallback. For non-street hits
-        // (villages/POIs), only trigger on comma-less leading-house-number queries (`"402 Beta"`, `"43 Egepar"`,
-        // `"219 Rue Yo"`) so postcode queries (`"10115 Berlin"`) and numbered districts (`"Praha 1"`) are untouched.
+        // (villages/POIs), trigger on comma-less leading-house-number queries (`"402 Beta"`, `"43 Egepar"`,
+        // `"219 Rue Yo"`) AND on houseless POIs matching comma-qualified address queries (`"Colón 432, Melo"`,
+        // `"Porvenir 252, Ballesteros"`), while leaving postcode queries (`"10115 Berlin"`) and numbered
+        // districts (`"Praha 1"`) untouched.
         let leading_hn = !p.q.contains(',') && starts_with_house_num(&p.q);
+        let comma_houseless_poi = p.q.contains(',') && e.kind == 2 && e.hnr == NONE;
         // Also catch 4-digit leading house numbers when the top hit is a country/settlement that did NOT match
         // a postcode at all (`"2208 Nicara"` -> `NI Nicaragua` with `postcode == NONE` and penalized score).
         let leading_4d_unmatched_place = e.kind == 0
@@ -1828,7 +2028,7 @@ impl World {
             && !p.q.contains(',')
             && p.q.split_whitespace().next().is_some_and(|t| t.len() == 4 && t.bytes().all(|b| b.is_ascii_digit()));
         if e.kind != 1 {
-            if !leading_hn && !leading_4d_unmatched_place {
+            if !leading_hn && !leading_4d_unmatched_place && !comma_houseless_poi {
                 return false;
             }
             if e.kind == 0 && e.postcode == NONE && h.score >= 7.0 {
@@ -1988,8 +2188,8 @@ impl World {
             }
         }
         if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-            push_back_far(p, lon, lat, &mut every_word);
-            push_back_far(p, lon, lat, &mut more);
+            push_back_far(&self.shards, p, lon, lat, &mut every_word);
+            push_back_far(&self.shards, p, lon, lat, &mut more);
         }
         if every_word.is_empty() {
             // (nothing better than a house found with the words as typed)
@@ -2091,13 +2291,13 @@ impl World {
                 }
                 let mut country_only: Vec<Hit> = pass1_hits.iter().copied().filter(|h| self.world != Some(h.shard as usize)).collect();
                 if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-                    push_back_far(p, lon, lat, &mut country_only);
+                    push_back_far(&self.shards, p, lon, lat, &mut country_only);
                 }
                 let best_country = self.merge(p, country_only);
                 let mut combined = world_hits.clone().unwrap_or_default();
                 combined.extend(pass1_hits);
                 if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-                    push_back_far(p, lon, lat, &mut combined);
+                    push_back_far(&self.shards, p, lon, lat, &mut combined);
                 }
                 let merged = self.merge(p, combined);
                 let allow_houses = p.filter.as_deref().is_none_or(Filter::allows_house_number);
@@ -2134,7 +2334,7 @@ impl World {
                 hits.extend(h);
             }
             if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-                push_back_far(p, lon, lat, &mut hits);
+                push_back_far(&self.shards, p, lon, lat, &mut hits);
             }
             return (self.merge(p, hits), shards.to_vec(), any_full);
         }
@@ -2154,7 +2354,7 @@ impl World {
         }
         // (a server with one shard and a map's view: far answers after near ones, as with many shards)
         if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
-            push_back_far(p, lon, lat, &mut hits);
+            push_back_far(&self.shards, p, lon, lat, &mut hits);
         }
         (self.merge(p, hits), shards.to_vec(), any_full)
     }
@@ -2171,8 +2371,8 @@ impl World {
             osm_id: u64,
             shard: u16,
             name: u32,
-            x: i32,
-            y: i32,
+            lon: f64,
+            lat: f64,
             town: u32,
             kind: u8,
             out_idx: usize,
@@ -2181,8 +2381,8 @@ impl World {
             shard: u16,
             name: u32,
             num: String,
-            x: i32,
-            y: i32,
+            lon: f64,
+            lat: f64,
         }
         // an entry of the world shard is also in its country's shard: once
         let mut out: Vec<Hit> = Vec::with_capacity(p.limit);
@@ -2204,10 +2404,12 @@ impl World {
                 }
             }
             let s = &self.shards[h.shard as usize];
+            let unit = s.unit();
+            let (hlon, hlat) = (h.x as f64 / unit, h.y as f64 / unit);
             let e = s.ent(h.ent);
             if h.is_street_house() {
                 let n = if h.num != NONE { s.num(&e, h.num).map(|n| n.0).unwrap_or_default() } else { h.interp.to_string() };
-                let near = |k: &SeenNum| search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 150.0;
+                let near = |k: &SeenNum| search::metres(k.lon, k.lat, hlon, hlat) < 150.0;
                 let same_house = |k: &SeenNum| {
                     if k.num != n || !near(k) {
                         return false;
@@ -2222,7 +2424,7 @@ impl World {
                 if seen_num.iter().any(same_house) {
                     continue;
                 }
-                seen_num.push(SeenNum { shard: h.shard, name: e.name, num: n, x: h.x, y: h.y });
+                seen_num.push(SeenNum { shard: h.shard, name: e.name, num: n, lon: hlon, lat: hlat });
             }
             // (a street's town)
             let town = if e.kind == 1 && e.adm != NONE { s.adm(e.adm).city } else { NONE };
@@ -2241,7 +2443,7 @@ impl World {
                 if k.kind != e.kind {
                     return false;
                 }
-                if search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) >= 400.0 {
+                if search::metres(k.lon, k.lat, hlon, hlat) >= 400.0 {
                     return false;
                 }
                 if k.shard == h.shard {
@@ -2262,8 +2464,8 @@ impl World {
                         osm_id: e.osm_id,
                         shard: h.shard,
                         name: e.name,
-                        x: h.x,
-                        y: h.y,
+                        lon: hlon,
+                        lat: hlat,
                         town,
                         kind: e.kind,
                         out_idx: oi,
@@ -2285,8 +2487,8 @@ impl World {
                     osm_id: e.osm_id,
                     shard: h.shard,
                     name: e.name,
-                    x: h.x,
-                    y: h.y,
+                    lon: hlon,
+                    lat: hlat,
                     town,
                     kind: e.kind,
                     out_idx,
@@ -2317,26 +2519,64 @@ impl World {
             return h;
         }
         let Some(cc) = g.str(g.adm(e.adm).cc) else { return h };
-        let (lon, lat) = (e.x as f64 / UNIT, e.y as f64 / UNIT);
+        let g_unit = g.unit();
+        let (lon, lat) = (e.x as f64 / g_unit, e.y as f64 / g_unit);
         for (k, s) in self.shards.iter().enumerate() {
             if Some(k) == self.world || s.meta.cc != cc || !s.covers(lon, lat) {
                 continue;
             }
-            let mut found = None;
             let mut cur = (usize::MAX, 0usize, 0usize);
-            s.cell(e.x.div_euclid(CELL), e.y.div_euclid(CELL), |id| {
-                if found.is_none() {
-                    // (v4: check kind from the hot row before decoding the cold record for the OSM id)
-                    let mut c = s.ent_cursor(id, &mut cur);
-                    if c.kind != 2 {
-                        return;
+            let (s_unit, s_cell) = (s.unit(), s.cell_units());
+            let (sx, sy) = ((lon * s_unit).round() as i32, (lat * s_unit).round() as i32);
+            let (scx, scy) = (crate::format::wrap_grid_x(sx.div_euclid(s_cell)), sy.div_euclid(s_cell));
+            let mut probe_cell = |cx: i32, cy: i32| -> Option<(u32, i32, i32)> {
+                let mut hit = None;
+                s.cell(cx, cy, |id| {
+                    if hit.is_none() {
+                        // (v4: check kind from the hot row before decoding the cold record for the OSM id)
+                        let mut c = s.ent_cursor(id, &mut cur);
+                        if c.kind != 2 {
+                            return;
+                        }
+                        s.ent_cold(&mut c);
+                        if c.osm_id == e.osm_id && c.osm_type == e.osm_type {
+                            hit = Some((id, c.x, c.y));
+                        }
                     }
-                    s.ent_cold(&mut c);
-                    if c.osm_id == e.osm_id && c.osm_type == e.osm_type {
-                        found = Some((id, c.x, c.y));
-                    }
+                });
+                hit
+            };
+            let mut found = probe_cell(scx, scy);
+            // When mixing legacy `1e5` and new `1e7` shards, a POI within ~0.5 m of a `0.01°` grid line can round
+            // onto the adjacent cell across scales: derive the bordering-cell direction from the same rounded
+            // integer remainders (`sx`, `sy`) used for `(scx, scy)` so IEEE-754 boundary drift never picks the wrong side.
+            if found.is_none() && g.coord_scale() != s.coord_scale() {
+                let (rx, ry) = (sx.rem_euclid(s_cell), sy.rem_euclid(s_cell));
+                let margin = (s_cell / 100).max(1);
+                let dx = if rx < margin {
+                    -1
+                } else if rx >= s_cell - margin {
+                    1
+                } else {
+                    0
+                };
+                let dy = if ry < margin {
+                    -1
+                } else if ry >= s_cell - margin {
+                    1
+                } else {
+                    0
+                };
+                if dx != 0 {
+                    found = probe_cell(crate::format::wrap_grid_x(scx + dx), scy);
                 }
-            });
+                if found.is_none() && dy != 0 {
+                    found = probe_cell(scx, scy + dy);
+                }
+                if found.is_none() && dx != 0 && dy != 0 {
+                    found = probe_cell(crate::format::wrap_grid_x(scx + dx), scy + dy);
+                }
+            }
             if let Some((ent, x, y)) = found {
                 return Hit { shard: k as u16, ent, num: NONE, interp: 0, score: h.score, x, y };
             }
@@ -2397,7 +2637,7 @@ impl World {
             let dy = (py - lat) * ky;
             dx * dx + dy * dy
         };
-        let seg_dist_sq = |ax: f64, ay: f64, bx: f64, by: f64| -> (f64, i32, i32) {
+        let seg_dist_sq = |ax: f64, ay: f64, bx: f64, by: f64, unit: f64| -> (f64, i32, i32) {
             let d_ax = wrap_dlon(ax - lon);
             let d_bx = d_ax + wrap_dlon(bx - ax);
             let (dx, dy) = ((d_bx - d_ax) * kx, (by - ay) * ky);
@@ -2413,9 +2653,8 @@ impl World {
             let cy_lat = ay + t * (by - ay);
             let ex = -rel_cx * kx;
             let ey = (lat - cy_lat) * ky;
-            (ex * ex + ey * ey, (cx_lon * UNIT).round() as i32, (cy_lat * UNIT).round() as i32)
+            (ex * ex + ey * ey, (cx_lon * unit).round() as i32, (cy_lat * unit).round() as i32)
         };
-        let (cx, cy) = (crate::format::wrap_grid_x(((lon * UNIT) as i32).div_euclid(CELL)), ((lat * UNIT) as i32).div_euclid(CELL));
         let rings_x = ((radius_km / (1.113 * cos_lat)).ceil() as i32).clamp(0, 48);
         let rings_y = ((radius_km / 1.105).ceil() as i32).clamp(0, 48);
         let rings = rings_x.max(rings_y);
@@ -2465,6 +2704,12 @@ impl World {
                     class_ok.clear();
                     class_ok.resize(s.n_classes(), 0);
                 }
+                let unit = s.unit();
+                let cell = s.cell_units();
+                let (cx, cy) = (
+                    crate::format::wrap_grid_x(((lon * unit).round() as i32).div_euclid(cell)),
+                    ((lat * unit).round() as i32).div_euclid(cell),
+                );
                 let strs = s.strs();
                 let hot = s.hot_view();
                 let grid = s.grid_view();
@@ -2546,15 +2791,16 @@ impl World {
                                 let mut m_sq = f64::INFINITY;
                                 let (mut hx, mut hy) = (e.x, e.y);
                                 if entry_ok || !addr_mode {
-                                    m_sq = dist_sq(e.lon(), e.lat());
+                                    m_sq = dist_sq(e.lon(unit), e.lat(unit));
                                     if e.kind == 1 {
                                         geom.geom(id, e.x, e.y, pts, |line| {
                                             for seg in line.windows(2) {
                                                 let (d_sq, sx, sy) = seg_dist_sq(
-                                                    seg[0].0 as f64 / UNIT,
-                                                    seg[0].1 as f64 / UNIT,
-                                                    seg[1].0 as f64 / UNIT,
-                                                    seg[1].1 as f64 / UNIT,
+                                                    seg[0].0 as f64 / unit,
+                                                    seg[0].1 as f64 / unit,
+                                                    seg[1].0 as f64 / unit,
+                                                    seg[1].1 as f64 / unit,
+                                                    unit,
                                                 );
                                                 if d_sq < m_sq {
                                                     (m_sq, hx, hy) = (d_sq, sx, sy);
@@ -2597,7 +2843,7 @@ impl World {
                                 if want_nums {
                                     if addr_mode {
                                         s.num_coords(&e, |k, nx, ny| {
-                                            let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
+                                            let d_sq = dist_sq(nx as f64 / unit, ny as f64 / unit);
                                             if d_sq <= max_d_sq {
                                                 let d = d_sq.sqrt();
                                                 found.push((
@@ -2608,11 +2854,14 @@ impl World {
                                             }
                                         });
                                     } else {
-                                        let keep = limit.clamp(1, 5);
-                                        let mut top = [(f64::INFINITY, 0u32, 0i32, 0i32); 5];
+                                        // Keep up to 8 candidates per street when `limit < 5` so co-located
+                                        // tie-breaking is consistent for `limit = 1..=4`; preserve the documented
+                                        // 5-per-street cap for `limit >= 5` (`layer=house`).
+                                        let keep = if limit < 5 { 8 } else { 5 };
+                                        let mut top = [(f64::INFINITY, 0u32, 0i32, 0i32); 8];
                                         let mut ntop = 0usize;
                                         s.num_coords(&e, |k, nx, ny| {
-                                            let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
+                                            let d_sq = dist_sq(nx as f64 / unit, ny as f64 / unit);
                                             if d_sq <= max_d_sq && (ntop < keep || d_sq < top[ntop - 1].0) {
                                                 let mut pos = ntop.min(keep - 1);
                                                 if ntop < keep {
@@ -2653,7 +2902,7 @@ impl World {
                     .then_with(|| a.2.num.cmp(&b.2.num))
             };
             // (some more than asked for: one house can have several places, and several entries can be at one point)
-            let want = limit.saturating_mul(3).saturating_add(5);
+            let want = limit.saturating_mul(4).saturating_add(16);
             if limit > 0 && found.len() > want.saturating_mul(3) {
                 found.select_nth_unstable_by(want, cmp_rev);
                 found.truncate(want);
@@ -2692,10 +2941,11 @@ impl World {
                     if h.1 == *num {
                         return true;
                     }
+                    let un = self.shards[shard_n as usize].unit();
                     orient_cc
                         && fh.2.shard == shard_n
                         && h.1.strip_prefix(num.as_str()).is_some_and(|r| r.starts_with('/'))
-                        && search::metres(xn as f64 / UNIT, yn as f64 / UNIT, fh.2.x as f64 / UNIT, fh.2.y as f64 / UNIT) <= TOWN_NAME_M
+                        && search::metres(xn as f64 / un, yn as f64 / un, fh.2.x as f64 / un, fh.2.y as f64 / un) <= TOWN_NAME_M
                 };
                 if let Some(d) = named.iter().filter(street).map(|h| found[h.0].0).reduce(f64::max) {
                     found[*n].0 = at.max(d + 0.001);
@@ -2729,7 +2979,93 @@ impl World {
                     }
                 }
             }
+            // Co-located address tie-breaking (within <= 0.02 m radial and <= 0.5 m inter-point distance):
+            // prefer primary building numbers ("50-6", "10號", "20/27", "116/109") over floor/unit strings (Korean
+            // `층`/`호`, leading `(`), non-digit-leading strings, leading-zero parcel codes ("06-01"), and Taiwan
+            // sub-units ("10之25號"), and prefer slash-qualified full numbers ("116/109", "539/41") over bare
+            // conscription prefixes ("116", "539") across both street-house hits and addressed named POIs.
+            // Snapshot sorted radial distances so the window scan is O(N) and order-independent.
             found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let number_rank = |t: &str| -> u8 {
+                let b = t.as_bytes();
+                if b.is_empty() {
+                    return 4;
+                }
+                if b[0] == b'(' || t.contains('층') || t.contains('호') {
+                    return 3;
+                }
+                if !b[0].is_ascii_digit() {
+                    return 2;
+                }
+                if (b.len() >= 2 && b[0] == b'0' && b[1].is_ascii_digit()) || t.contains('之') {
+                    return 1;
+                }
+                0
+            };
+            let hnr_of = |h: &Hit| -> String {
+                let s = &self.shards[h.shard as usize];
+                let e = s.ent(h.ent);
+                if h.is_street_house() {
+                    s.num(&e, h.num).map(|n| n.0).unwrap_or_default()
+                } else if e.kind == 2 && e.hnr != NONE {
+                    s.str(e.hnr).unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            };
+            // Only decode house numbers for entries that actually have a radial neighbour within 0.02 m.
+            let orig_d: Vec<f64> = found.iter().map(|f| f.0).collect();
+            let has_close_pair = orig_d.windows(2).any(|w| w[1] - w[0] <= 0.02);
+            if has_close_pair {
+                let hnr_meta: Vec<(u8, String, f64, f64)> = found
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let close_left = idx > 0 && orig_d[idx] - orig_d[idx - 1] <= 0.02;
+                        let close_right = idx + 1 < orig_d.len() && orig_d[idx + 1] - orig_d[idx] <= 0.02;
+                        if !close_left && !close_right {
+                            return (4, String::new(), 0.0, 0.0);
+                        }
+                        let hn = hnr_of(&f.2);
+                        let r = number_rank(&hn);
+                        let u = self.shards[f.2.shard as usize].unit();
+                        (r, hn, f.2.x as f64 / u, f.2.y as f64 / u)
+                    })
+                    .collect();
+                let mut adj = orig_d.clone();
+                let mut lo = 0usize;
+                for idx in 0..found.len() {
+                    while lo < idx && orig_d[idx] - orig_d[lo] > 0.02 {
+                        lo += 1;
+                    }
+                    let (ri, ref hi, lon_i, lat_i) = hnr_meta[idx];
+                    if hi.is_empty() {
+                        continue;
+                    }
+                    let mut j = lo;
+                    while j < found.len() && orig_d[j] - orig_d[idx] <= 0.02 {
+                        if j != idx {
+                            let (rj, ref hj, lon_j, lat_j) = hnr_meta[j];
+                            if !hj.is_empty() && search::metres(lon_i, lat_i, lon_j, lat_j) <= 0.5 {
+                                if rj < ri {
+                                    adj[idx] = adj[idx].max(orig_d[j] + 0.002 * (ri - rj) as f64);
+                                } else if rj == ri
+                                    && ri == 0
+                                    && hj.len() > hi.len()
+                                    && hj.strip_prefix(hi.as_str()).is_some_and(|rest| rest.starts_with('/'))
+                                {
+                                    adj[idx] = adj[idx].max(orig_d[j] + 0.001);
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                }
+                for (f, d) in found.iter_mut().zip(adj) {
+                    f.0 = d;
+                }
+                found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
             let mut out: Vec<Hit> = Vec::with_capacity(found.len().min(limit));
             // the houses in `out`: number, street, OpenStreetMap object
             let mut houses: Vec<HouseSeen> = Vec::new();
@@ -2740,20 +3076,20 @@ impl World {
                 h.score = m as f32;
                 if limit > 1 && h.is_street_house() {
                     let s = &self.shards[h.shard as usize];
+                    let unit = s.unit();
+                    let (hlon, hlat) = (h.x as f64 / unit, h.y as f64 / unit);
                     let e = s.ent(h.ent);
                     let num = s.num(&e, h.num).map(|n| n.0).unwrap_or_default();
                     let osm = s.num_osm_ent(&e, h.num);
                     let same = |k: &HouseSeen| {
                         k.shard == h.shard
                             && k.num == num
-                            && ((k.osm.is_some() && k.osm == osm)
-                                || k.name == e.name
-                                    && search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 100.0)
+                            && ((k.osm.is_some() && k.osm == osm) || k.name == e.name && search::metres(k.lon, k.lat, hlon, hlat) < 100.0)
                     };
                     if houses.iter().any(same) {
                         continue;
                     }
-                    houses.push(HouseSeen { shard: h.shard, name: e.name, num, osm, x: h.x, y: h.y });
+                    houses.push(HouseSeen { shard: h.shard, name: e.name, num, osm, lon: hlon, lat: hlat });
                 }
                 out.push(h);
             }
@@ -2815,8 +3151,9 @@ impl World {
                 .map(|(_, oid)| oid)
                 .filter(|&id| id > 0)
                 .unwrap_or_else(|| ((h.shard as u64) << 40) | ((h.ent as u64) << 12) | ((h.num.min(4095)) as u64) | 1);
-            let lon = h.x as f64 / UNIT;
-            let lat = h.y as f64 / UNIT;
+            let unit = s.unit();
+            let lon = h.x as f64 / unit;
+            let lat = h.y as f64 / unit;
             let category = if is_house {
                 "place".to_string()
             } else if class.key != NONE {
@@ -2944,7 +3281,7 @@ impl World {
             push_str_json(&mut out, &display_name);
             if let (Some(x), true) = (e.ext, !is_house) {
                 // Photon extent is [west, north, east, south]; Nominatim boundingbox is [south, north, west, east] strings
-                let (w, n_lat, e_lon, s_lat) = (x[0] as f64 / UNIT, x[1] as f64 / UNIT, x[2] as f64 / UNIT, x[3] as f64 / UNIT);
+                let (w, n_lat, e_lon, s_lat) = (x[0] as f64 / unit, x[1] as f64 / unit, x[2] as f64 / unit, x[3] as f64 / unit);
                 let _ = write!(&mut out, ",\"boundingbox\":[\"{s_lat:.7}\",\"{n_lat:.7}\",\"{w:.7}\",\"{e_lon:.7}\"]");
             }
             if addressdetails {
@@ -3002,10 +3339,11 @@ impl World {
             if n > 0 {
                 out.push(',');
             }
+            let unit = s.unit();
             out.push_str("{\"geometry\":{\"coordinates\":[");
-            push_f64(&mut out, h.x as f64 / UNIT);
+            push_f64(&mut out, h.x as f64 / unit);
             out.push(',');
-            push_f64(&mut out, h.y as f64 / UNIT);
+            push_f64(&mut out, h.y as f64 / unit);
             out.push_str("],\"type\":\"Point\"},\"properties\":{");
 
             let mut first = true;
@@ -3068,7 +3406,7 @@ impl World {
                     if k > 0 {
                         out.push(',');
                     }
-                    push_f64(&mut out, c as f64 / UNIT);
+                    push_f64(&mut out, c as f64 / unit);
                 }
                 out.push(']');
             }
@@ -3313,13 +3651,14 @@ impl World {
                 pr.insert("osm_type".into(), serde_json::Value::String((ot as char).to_string()));
                 pr.insert("osm_id".into(), serde_json::Value::from(oid));
             }
+            let unit = s.unit();
             if let (Some(x), true) = (e.ext, !h.is_street_house()) {
-                pr.insert("extent".into(), serde_json::json!(x.iter().map(|&v| v as f64 / UNIT).collect::<Vec<_>>()));
+                pr.insert("extent".into(), serde_json::json!(x.iter().map(|&v| v as f64 / unit).collect::<Vec<_>>()));
             }
             feats.push(serde_json::json!({
                 "type": "Feature",
                 "properties": pr,
-                "geometry": { "type": "Point", "coordinates": [h.x as f64 / UNIT, h.y as f64 / UNIT] }
+                "geometry": { "type": "Point", "coordinates": [h.x as f64 / unit, h.y as f64 / unit] }
             }));
         }
         serde_json::json!({ "type": "FeatureCollection", "features": feats }).to_string()

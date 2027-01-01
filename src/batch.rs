@@ -3,7 +3,7 @@
 //! Reads rows in bounded chunks, runs forward or reverse geocoding in parallel directly against
 //! memory-mapped shards using `std::thread::scope`, preserves exact input row order, and writes
 //! RFC-4180 escaped output with appended `tachyon_*` columns.
-use crate::format::{NONE, UNIT};
+use crate::format::NONE;
 use crate::search::{Hit, Query};
 use crate::world::World;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -280,9 +280,10 @@ impl RowOut {
         } else {
             (String::new(), s.meta.cc.to_ascii_uppercase())
         };
+        let unit = s.unit();
         Self {
-            lon: format!("{:.7}", h.x as f64 / UNIT),
-            lat: format!("{:.7}", h.y as f64 / UNIT),
+            lon: format!("{:.7}", h.x as f64 / unit),
+            lat: format!("{:.7}", h.y as f64 / unit),
             name,
             housenumber,
             street,
