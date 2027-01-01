@@ -8575,6 +8575,70 @@ fn nl_autocomplete_maastr_and_caribbean_postcodes_work() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Fiji numbers houses "yv#18", "NA77" and "Naisoso R 8", and has buildings that are called "NA17" and "N#12".
+#[test]
+fn house_numbers_of_words_and_signs() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-labels", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("fj", text::country_langs("fj"));
+    let place = |osm_id: u64, kind, key: &str, value: &str| Place {
+        osm_type: b'W',
+        osm_id,
+        kind,
+        city: "Nadi".into(),
+        lon: 177.39 + osm_id as f64 * 1e-4,
+        lat: -17.79,
+        cc: "fj".into(),
+        key: key.into(),
+        value: value.into(),
+        ..Default::default()
+    };
+    let streets: [(&str, &[&str]); 4] = [
+        ("Narewa Road", &["yv#18", "yv#12", "NA77", "7"]),
+        ("Jet View Road", &["Naisoso R 8", "12"]),
+        ("Naisoso Road", &["3"]),
+        ("Denarau Island", &["Block 900"]),
+    ];
+    for (i, (street, numbers)) in streets.iter().enumerate() {
+        let id = 10 * (i as u64 + 1);
+        b.add(&Place { names: vec![(*street).into()], ..place(id, Kind::Street, "highway", "residential") });
+        for (k, n) in numbers.iter().enumerate() {
+            b.add(&Place { street: (*street).into(), housenumber: (*n).into(), ..place(id + 1 + k as u64, Kind::House, "place", "house") });
+        }
+    }
+    for (id, name, street) in [(91, "NA17", "Narewa Road"), (92, "N#12", "Narewa Road"), (93, "Block 4", "Denarau Island")] {
+        b.add(&Place { names: vec![name.into()], street: street.into(), ..place(id, Kind::Poi, "building", "yes") });
+    }
+    b.finish(&dir.join("fj.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (q, want_name, want_hn) in [
+        ("yv#18 Narewa Road, Nadi", "Narewa Road", Some("yv#18")),
+        ("Narewa Road yv#12, Nadi", "Narewa Road", Some("yv#12")),
+        ("narewa road yv#12 nadi", "Narewa Road", Some("yv#12")),
+        ("Narewa Road NA77, Nadi", "Narewa Road", Some("NA77")),
+        ("Jet View Road Naisoso R 8, Nadi", "Jet View Road", Some("Naisoso R 8")),
+        ("Denarau Island Block 900, Nadi", "Denarau Island", Some("Block 900")),
+        // a building that the query names, and a number next to another number
+        ("NA17, Narewa Road, Nadi", "NA17", None),
+        ("NA17 Narewa Road, Nadi", "NA17", None),
+        ("Narewa Road 7, Nadi", "Narewa Road", Some("7")),
+    ] {
+        for limit in [1, 5] {
+            let hits = w.search(&Query { q: q.into(), limit, typos: true, ..Default::default() });
+            let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+            let p = &v["features"][0]["properties"];
+            assert_eq!(p["name"].as_str().or(p["street"].as_str()), Some(want_name), "{q}: {v}");
+            assert_eq!(p["housenumber"].as_str(), want_hn, "{q}: {v}");
+        }
+    }
+    let hits = w.search(&Query { q: "Narewa Road 15 NA77, Nadi".into(), limit: 1, typos: true, ..Default::default() });
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+    assert_ne!(v["features"][0]["properties"]["housenumber"].as_str(), Some("NA77"), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn house_numbers_as_the_map_writes_them() {
     use tachyon::build::{Kind, Place};

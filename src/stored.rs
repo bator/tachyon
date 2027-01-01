@@ -21,6 +21,26 @@ struct Word {
     seg: u16,
 }
 
+/// The house numbers of up to three words, with a digit and a letter, that the first part of a query may hold, each
+/// with the query without it; the longest first: "Adamstown PCRN 1ZZ" is another house than "PCRN 1ZZ".
+pub(crate) fn labels(q: &str) -> Vec<(String, String)> {
+    let (first, tail) = q.split_at(q.find(',').unwrap_or(q.len()));
+    let words: Vec<&str> = first.split_whitespace().collect();
+    let mut out = Vec::new();
+    for n in (1..=3.min(words.len().saturating_sub(1))).rev() {
+        for (i, label) in words.windows(n).enumerate() {
+            let has = |f: fn(char) -> bool| label.iter().any(|w| w.contains(f));
+            if has(char::is_numeric) && has(char::is_alphabetic) && out.len() < MAX_LABELS {
+                let rest = [&words[..i], &words[i + n..]].concat().join(" ");
+                out.push((label.join(" "), rest + tail));
+            }
+        }
+    }
+    out
+}
+
+const MAX_LABELS: usize = 8;
+
 /// A query as its house numbers are compared: letters and digits only, word boundaries, and comma segments.
 pub(crate) struct Typed {
     chars: Vec<char>,
@@ -165,6 +185,36 @@ impl Typed {
         let n = what.len();
         let end = if n == 0 || n > self.chars.len() { 0 } else { self.chars.len() - n + 1 };
         (0..end).filter(move |&p| self.edges[p] && self.edges[p + n] && self.chars[p..p + n] == *what).map(move |p| (p, p + n))
+    }
+
+    /// Whether the query has the entry's name and the name has a number: "NA17" is then the building, not a house.
+    pub(crate) fn has_numbered_name(&self, s: &Shard, e: &Ent<'_>) -> bool {
+        let mut buf = String::new();
+        let (name, _) = tokenize_norm(s.strs().get(e.name, &mut buf));
+        name.iter().any(|c| c.is_numeric()) && self.at(&name).next().is_some()
+    }
+
+    /// The house `label` of the street that the rest of the query, this one, names: another number there ("Main Street
+    /// 12 3B") must be the street's.
+    pub(crate) fn labelled_house(&self, s: &Shard, e: &Ent<'_>, bbox: Option<[f64; 4]>, label: &str) -> Option<(u32, i32, i32)> {
+        let (wanted, _) = tokenize_norm(label);
+        let (_, name) = tokenize_norm(s.strs().get(e.name, &mut String::new()));
+        let other_number = |w: &Word| w.has_digit && w.seg == 0 && !name.iter().any(|n| n.as_slice() == &self.chars[w.start..w.end]);
+        if e.kind != 1 || wanted.len() < 2 || self.words.iter().any(other_number) {
+            return None;
+        }
+        let (unit, mut num, mut found, mut scanned) = (s.unit(), Vec::with_capacity(24), None, 0u32);
+        s.nums(e, |i, h| {
+            scanned += 1;
+            if h.n == u32::MAX || !h.rest.is_empty() {
+                push_norm_num(&h, &mut num);
+                if num == wanted && bbox.is_none_or(|b| crate::world::bbox_contains(b, h.x as f64 / unit, h.y as f64 / unit)) {
+                    found = Some((i, h.x, h.y));
+                }
+            }
+            found.is_none() && scanned <= MAX_STORED_SCAN
+        });
+        found
     }
 
     /// The longest of the street's house numbers that stands in the query (within `bbox` when set), unless the

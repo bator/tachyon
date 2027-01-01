@@ -1347,11 +1347,13 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
         (hits.into_iter().map(|r| r.hit).collect(), full, kind_full, exact_done)
     };
     let mut out = search_shard_read(s, shard, p, memo, pass);
-    let Some(first) = out.0.first() else { return strip(out) };
     if !p.q.contains(|c: char| c.is_numeric()) || p.filter.as_deref().is_some_and(|f| !f.allows_house_number()) {
         return strip(out);
     }
     let typed = crate::stored::Typed::new(&p.q);
+    let Some(first) = out.0.first() else {
+        return strip(typed.has_label().then(|| search_shard_labelled(s, shard, p, memo, pass)).flatten().unwrap_or(out));
+    };
     let already_exact = (first.flags & HF_EXACT_HOUSE) != 0;
     if already_exact && !typed.has_label() {
         return strip(out);
@@ -1418,10 +1420,43 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
         let mut more = search_shard_read(s, shard, &Query { limit: STORED_LIMIT, ..p.clone() }, memo, pass);
         if improve(&mut more.0, &checked_ents, false) {
             more.0.truncate(p.limit);
-            return strip(more);
+            out = more;
         }
     }
+    let top = out.0[0];
+    if (top.flags & HF_EXACT_HOUSE) == 0 && typed.has_label() && !typed.has_numbered_name(s, &s.ent(top.hit.ent)) {
+        out = search_shard_labelled(s, shard, p, memo, pass).unwrap_or(out);
+    }
     strip(out)
+}
+
+/// A house number that holds words or signs ("Narewa Road yv#18", "Jet View Road Naisoso R 8") hides the street from
+/// the search, or finds a building of nearly that name ("NA17" for "NA77"). The street is looked up without it: an
+/// answer only when every other word is the street's and the street has a house of exactly that number.
+fn search_shard_labelled(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> Option<ShardAnswer> {
+    for (label, rest) in crate::stored::labels(&p.q) {
+        let street = crate::stored::Typed::new(&rest);
+        let more = Query { q: rest, limit: p.limit.max(8), typos: false, ..p.clone() };
+        let mut out = search_shard_read(s, shard, &more, memo, pass);
+        if !out.1 {
+            continue;
+        }
+        out.0.retain_mut(|r| {
+            if (r.flags & HF_ALLOW_STORED) == 0 || (r.flags & HF_PC_MISMATCH) != 0 {
+                return false;
+            }
+            let Some((num, x, y)) = street.labelled_house(s, &s.ent(r.hit.ent), p.bbox, &label) else { return false };
+            (r.hit.num, r.hit.interp, r.hit.x, r.hit.y) = (num, 0, x, y);
+            r.hit.score += 1.2;
+            r.flags |= HF_EXACT_HOUSE;
+            true
+        });
+        if !out.0.is_empty() {
+            out.0.truncate(p.limit);
+            return Some(out);
+        }
+    }
+    None
 }
 
 /// A shard's hits, whether they have every word, whether words were misspelled, and whether an exact search was enough.
