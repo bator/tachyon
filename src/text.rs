@@ -1934,10 +1934,12 @@ pub enum PostcodeMode {
     /// Africa (house numbers `J132`, `MKS/KSN/2012`, streets `Rue 12.275`, Ghana's postcodes `GA-216-2036`). Not South
     /// Africa, where `R55` is a road, nor Eswatini, whose postcodes are `H100`.
     Africa,
+    /// No country: the second reading of a query whose numbers may be those of a name (`Jalan 18/2`, `Simpang 50`)
+    Named,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 23;
+    pub const COUNT: usize = 24;
 
     /// The rules for a query in the shard of `cc`. Puerto Rico is in the shard of the United States, Aruba and Curaçao in
     /// that of the Netherlands.
@@ -3168,17 +3170,19 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     let mut out = Parsed::default();
     let mut num_at = None;
     let mut n_nums = 0;
-    let roles = if matches!(mode, PostcodeMode::Asia | PostcodeMode::Han | PostcodeMode::Caribbean | PostcodeMode::Central) {
-        let segs: Vec<Vec<&str>> =
-            q.split_inclusive([',', ';']).map(|s| s.trim_end_matches([',', ';']).split_whitespace().collect()).collect();
-        match mode {
-            PostcodeMode::Han => crate::asia::han_roles(&segs),
-            PostcodeMode::Asia => crate::asia::roles(&segs),
-            _ => crate::caribbean::roles(&segs, mode == PostcodeMode::Central),
-        }
-    } else {
-        Vec::new()
-    };
+    let roles =
+        if matches!(mode, PostcodeMode::Asia | PostcodeMode::Han | PostcodeMode::Caribbean | PostcodeMode::Central | PostcodeMode::Named) {
+            let segs: Vec<Vec<&str>> =
+                q.split_inclusive([',', ';']).map(|s| s.trim_end_matches([',', ';']).split_whitespace().collect()).collect();
+            match mode {
+                PostcodeMode::Han => crate::asia::han_roles(&segs),
+                PostcodeMode::Asia => crate::asia::roles(&segs),
+                PostcodeMode::Named => crate::asia::name_roles(&segs),
+                _ => crate::caribbean::roles(&segs, mode == PostcodeMode::Central),
+            }
+        } else {
+            Vec::new()
+        };
     for (seg_no, raw_seg) in q.split_inclusive([',', ';']).enumerate() {
         let ends_comma = raw_seg.ends_with(',');
         let seg = raw_seg.trim_end_matches([',', ';']);
@@ -3456,6 +3460,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 | PostcodeMode::Han
                 | PostcodeMode::Caribbean
                 | PostcodeMode::Central
+                | PostcodeMode::Named
                 | PostcodeMode::Fr => {}
                 // Australian land without a house number yet has the number of its lot ("Lot 4 Marion Road")
                 PostcodeMode::UnitSlash => {

@@ -376,6 +376,20 @@ pub fn roles(segs: &[Vec<&str>]) -> Vec<Vec<Role>> {
     out
 }
 
+/// The roles when the numbers of the first part that has some are those of a name: "Jalan 18/2, Petaling Jaya",
+/// "Mentiri, Simpang 186-13". A bare number of four digits or more may be a postcode.
+pub fn name_roles(segs: &[Vec<&str>]) -> Vec<Vec<Role>> {
+    let mut out: Vec<Vec<Role>> = segs.iter().map(|s| vec![Role::Any; s.len()]).collect();
+    let bare = |t: &str| t.len() >= 4 && t.bytes().all(|b| b.is_ascii_digit());
+    let of_name = |t: &str| has_digit(t) && !is_postcode(t) && !bare(clean(t));
+    if let Some((s, r)) = segs.iter().zip(&mut out).find(|(s, _)| s.iter().any(|t| of_name(t))) {
+        for (_, r) in s.iter().zip(r).filter(|(t, _)| of_name(t)) {
+            *r = Role::Text;
+        }
+    }
+    out
+}
+
 /// A house number of the map that does not begin with a digit of ours, without its label: `No. 153`, `৫৭`, `Building 27`.
 pub fn number_key(n: &str) -> String {
     let n = n.trim();

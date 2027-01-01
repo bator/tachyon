@@ -10660,6 +10660,95 @@ fn a_small_country_with_every_word_is_asked() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Where streets are named by a number, the number of the query is the street's and not that of a house on any other
+/// street of the kind, unless the query names that street.
+#[test]
+fn the_number_of_a_street_is_not_a_house_number() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-numbered-streets", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // country, town, its streets with a house on each
+    let countries: [(&str, &str, &[(&str, &str)]); 6] = [
+        ("bn", "Gadong", &[("Simpang 50", "7"), ("Simpang 126", "50"), ("Simpang 186", "13"), ("Simpang 186-13", "4")]),
+        ("my", "Petaling Jaya", &[("Jalan 18/2", "9"), ("Jalan Petaling", "18/2"), ("Jalan Petaling", "18")]),
+        ("iq", "بغداد", &[("831-32", "3"), ("شارع قطر الندى", "831-32")]),
+        ("kw", "تيماء", &[("شارع 1 جادة 3", "2"), ("شارع 3 جادة 1", "2"), ("شارع 1 جادة 1", "3")]),
+        ("vn", "Hà Nội", &[("Ngõ 188 Phố Nguyễn Lân", "5"), ("Phố Nguyễn Lân", "188")]),
+        ("am", "Երևան", &[("Ավան 8-րդ փողոց", "1"), ("Ավան 12-րդ փողոց", "8")]),
+    ];
+    for (c, (cc, town, streets)) in countries.iter().enumerate() {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        let mut add = |n: usize, p: Place| {
+            let (lon, lat) = (100.0 + c as f64 + n as f64 * 0.003, 10.0);
+            b.add(&Place { osm_type: b'W', osm_id: (100 * c + n) as u64, lon, lat, cc: cc.to_string(), ..p });
+        };
+        add(
+            0,
+            Place {
+                kind: Kind::Place,
+                names: vec![town.to_string()],
+                importance: 0.7,
+                key: "place".into(),
+                value: "city".into(),
+                ..Default::default()
+            },
+        );
+        for (i, (street, hnr)) in streets.iter().enumerate() {
+            add(
+                2 * i + 1,
+                Place {
+                    kind: Kind::Street,
+                    names: vec![street.to_string()],
+                    city: town.to_string(),
+                    importance: 0.1,
+                    key: "highway".into(),
+                    value: "residential".into(),
+                    ..Default::default()
+                },
+            );
+            add(
+                2 * i + 2,
+                Place {
+                    kind: Kind::House,
+                    street: street.to_string(),
+                    housenumber: hnr.to_string(),
+                    city: town.to_string(),
+                    key: "building".into(),
+                    value: "yes".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    for (q, street, number) in [
+        ("Simpang 50, Gadong", "Simpang 50", None),
+        ("Gadong, Simpang 50", "Simpang 50", None),
+        ("Simpang 186-13, Gadong", "Simpang 186-13", None),
+        ("Jalan 18/2, Petaling Jaya", "Jalan 18/2", None),
+        ("831-32, بغداد", "831-32", None),
+        ("شارع 1 جادة 3, تيماء", "شارع 1 جادة 3", None),
+        ("شارع 3 جادة 1, تيماء", "شارع 3 جادة 1", None),
+        ("Ngõ 188 Phố Nguyễn Lân, Hà Nội", "Ngõ 188 Phố Nguyễn Lân", None),
+        ("Ավան 8-րդ փողոց, Երևան", "Ավան 8-րդ փողոց", None),
+        // a house on the street that the query names
+        ("Jalan Petaling 18, Petaling Jaya", "Jalan Petaling", Some("18")),
+        ("Phố Nguyễn Lân 188, Hà Nội", "Phố Nguyễn Lân", Some("188")),
+        ("50 Simpang 126, Gadong", "Simpang 126", Some("50")),
+        ("9 Jalan 18/2, Petaling Jaya", "Jalan 18/2", Some("9")),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "default")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let name = if number.is_some() { &p["street"] } else { &p["name"] };
+        assert_eq!((name.as_str(), p["housenumber"].as_str()), (Some(street), number), "{q}: {v}");
+    }
+    drop(w);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Several countries share the one-degree cell under the centre of the map: the one the map is on is asked as well, not
 /// only the first two, or an address of Liechtenstein is found in Switzerland.
 #[test]

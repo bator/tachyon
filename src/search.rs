@@ -1048,8 +1048,36 @@ fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: b
         }
         None => (text::words_query(q, langs, preserve_last), None),
     };
+    let cw = leave_out_pairs(&mut w, cw);
     let cw = keep_numbers(&mut w, cw);
     (w, cw)
+}
+
+/// The pairs of a name without spaces overlap ("กร", "รุ", "ุง"), so of a query with more than `MAX_WORDS` words every
+/// other one can go and each character is still asked for: the town of a long street's name, and the street behind a
+/// long town's ("กรุงเทพมหานคร, ถนนนางลิ้นจี่"), would be cut off otherwise.
+fn leave_out_pairs(w: &mut Vec<String>, comma_word: Option<usize>) -> Option<usize> {
+    let more = w.len().saturating_sub(MAX_WORDS);
+    if more == 0 {
+        return comma_word;
+    }
+    let is_pair = |t: &str| t.chars().count() > 1 && t.chars().all(text::is_ngram_script);
+    let overlap = |a: &str, b: &str| is_pair(a) && is_pair(b) && a.chars().next_back() == b.chars().next();
+    let mut spare: Vec<usize> = Vec::new();
+    for i in 1..w.len() - 1 {
+        if spare.last() != Some(&(i - 1)) && overlap(&w[i - 1], &w[i]) && overlap(&w[i], &w[i + 1]) {
+            spare.push(i);
+        }
+    }
+    let n = spare.len();
+    // (spread over the query when not all of them have to go)
+    let mut out: Vec<usize> = if n > more { (0..more).map(|k| spare[k * n / more]).collect() } else { spare };
+    let before = |c: usize| c - out.iter().filter(|&&i| i < c).count();
+    let comma_word = comma_word.map(before);
+    while let Some(i) = out.pop() {
+        w.remove(i);
+    }
+    comma_word
 }
 
 /// A long Thai or Khmer name alone can be more pairs than `MAX_WORDS`, and then the number that tells its lanes
@@ -1374,6 +1402,93 @@ fn search_shard_opts(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass
 }
 
 fn search_shard_read(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, pass: SearchPass) -> (Vec<RankedHit>, bool, bool, bool) {
+    let out = search_shard_read_as_address(s, shard, p, memo, pass);
+    if !has_numbered_names(&s.meta.cc) || !p.q.contains(|c: char| c.is_numeric()) {
+        return out;
+    }
+    // "Jalan 18/2, Petaling Jaya" and "Simpang 50, Gadong" are streets. The number read as a house is on any "Jalan" or
+    // "Simpang" of the town, so unless the house is on a street that the query names, a street or an object that has the
+    // number in its name and every other word of the query comes first.
+    let named = text::PostcodeMode::Named;
+    let (read, read_named) = (parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q)), parse_of(&p.q, named));
+    if read.nums == read_named.nums && read.text == read_named.text || is_named_house(s, p, &read, out.0.first()) {
+        return out;
+    }
+    // (more than asked for, as "Street 3 Lane 1" and "Street 1 Lane 3" have the same words)
+    let more = Query { limit: p.limit.max(8), ..p.clone() };
+    let mut hits = search_shard_as(s, shard, if p.limit == 0 { p } else { &more }, memo, named, pass);
+    let exact_done = out.3 && hits.3;
+    let langs = s.effective_langs();
+    let parts: Vec<Vec<String>> = p.q.split(',').map(|t| text::words(t, langs)).collect();
+    // (without a comma the town stands before or behind it)
+    let is_typed = |h: &RankedHit| {
+        s.str(s.ent(h.hit.ent).name).is_some_and(|n| {
+            let n = text::words(&n, langs);
+            parts.contains(&n) || (parts.len() == 1 && !n.is_empty() && (parts[0].starts_with(&n) || parts[0].ends_with(&n)))
+        })
+    };
+    let numbers: Vec<String> =
+        text::words(&read_named.text, langs).into_iter().filter(|w| w.starts_with(|c: char| c.is_ascii_digit())).collect();
+    hits.0.retain(|h| {
+        s.str(s.ent(h.hit.ent).name).is_some_and(|n| {
+            let n = text::words(&n, langs);
+            numbers.iter().all(|w| n.contains(w))
+        })
+    });
+    // (the number is found, as that of a house is: the town alone does not come before "831-32, بغداد")
+    for h in &mut hits.0 {
+        h.hit.score += NUMBER_FOUND + if is_typed(h) { 0.2 } else { 0.0 };
+    }
+    hits.0.sort_by(|a, b| b.hit.score.total_cmp(&a.hit.score));
+    // (a house that was found gives way only to the very name that was typed)
+    let house = out.0.first().is_some_and(|h| {
+        let e = s.ent(h.hit.ent);
+        h.hit.is_street_house() || (e.kind == 2 && e.hnr != NONE)
+    });
+    if hits.1 && hits.0.first().is_some_and(|h| !h.hit.is_street_house() && (!house || is_typed(h))) {
+        hits.0.truncate(p.limit);
+        return (hits.0, hits.1, hits.2, exact_done);
+    }
+    (out.0, out.1, out.2, exact_done)
+}
+
+/// What an exact house number adds to the score of its street.
+const NUMBER_FOUND: f32 = 1.2;
+
+/// Countries where many streets have no other name than a number.
+fn has_numbered_names(cc: &str) -> bool {
+    text::PostcodeMode::from_cc(cc) == text::PostcodeMode::Asia
+        || matches!(cc, "bt" | "cn" | "jp" | "kg" | "kp" | "kr" | "kz" | "mn" | "tj" | "tl" | "tm" | "tw")
+}
+
+/// A house with the number of the query on a street that the query names: every word of the street but its kind is in
+/// the query ("Simpang 126" is not in "Simpang 50", nor "Street 1 Lane 1" in "Street 1 Lane 3"), and every word before
+/// the first comma is in the name ("Ngách 604/158 đường Ngọc Thụy" is a lane, not a number on "Đường Ngọc Thụy").
+fn is_named_house(s: &Shard, p: &Query, read: &text::Parsed, hit: Option<&RankedHit>) -> bool {
+    let Some(h) = hit.filter(|h| h.hit.is_street_house()) else { return false };
+    let Some(name) = s.str(s.ent(h.hit.ent).name) else { return false };
+    let langs = s.effective_langs();
+    let name = text::words(&name, langs);
+    let mut typed = text::words(&p.q, langs);
+    let is_kind = |w: &str| text::is_street_kind(w, langs) || text::is_street_connector(w);
+    let named = name.iter().all(|w| match typed.iter().position(|t| t == w) {
+        Some(i) => {
+            typed.swap_remove(i);
+            true
+        }
+        None => is_kind(w),
+    });
+    let before = read.comma_at.map_or("", |at| &read.text[..at]);
+    named && text::words(before, langs).iter().all(|w| name.contains(w) || text::is_street_connector(w))
+}
+
+fn search_shard_read_as_address(
+    s: &Shard,
+    shard: u16,
+    p: &Query,
+    memo: Option<&Memo>,
+    pass: SearchPass,
+) -> (Vec<RankedHit>, bool, bool, bool) {
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     use text::PostcodeMode as Mode;
     let dual_mode = matches!(mode, Mode::Asia | Mode::Han | Mode::Caribbean | Mode::Central);
